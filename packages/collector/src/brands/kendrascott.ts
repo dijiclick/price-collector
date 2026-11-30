@@ -35,10 +35,13 @@ const API = "https://fio8iwwu.api.commercecloud.salesforce.com";
 const ORG = "f_ecom_bbkx_prd";
 const SITE_ID = "KendraScott";
 const CGID = "sales";
-const PAGE = 200;
-const MAX_PAGES = 10;
+// 2026-11-30: with promotions expanded (Black Friday, 11-27) a 200-hit page
+// past offset ~600 takes SCAPI over its 60 s gateway limit and answers 504, so
+// every run failed (2 runs). 50 hits a call, 40 calls: same 2,000-hit reach.
+export const PAGE = 50;
+const MAX_PAGES = 40;
 const CAP = 1500;
-const PAUSE_MS = 600;
+const PAUSE_MS = 300;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const num = (x: unknown): number | null => {
