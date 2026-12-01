@@ -29,6 +29,14 @@
  * The season rate has moved five times in three weeks, so the collector now
  * reads it off one plain-KIŞK product page each run (`seasonPercentFromHtml`)
  * and this constant is only the fallback.
+ * 2026-12-01: the winter season ENDED. Plain KIŞK pages (Sirius, Milda, Golal)
+ * print only the shelf price — no "Sepette" label, no ugur-discount block —
+ * while indirim20/40/50 pages still show their label. The collector used to
+ * read "no label" as "use the 30 % fallback", so ~156 full-price winter rows
+ * per page carried an invented 30 % basket price (quality: 3/5 sampled prices
+ * differ, ours 2,344.93 vs the shop's 3,349.90). A product page that loads but
+ * has no label now means 0 %, and this fallback (used only when no page
+ * answers, and by pasted-link lookups) is 0 so it can never invent a discount.
  * The basket price is the shelf price × (100 − NN) / 100, rounded half-up to
  * the kuruş (1.469,90 at 25 % → 1.102,43). As with DeFacto / LCW / Altınbaş,
  * the basket price is stored as the price and the shelf price as the list price.
@@ -42,7 +50,7 @@ const SITE = "https://www.nisantasishoes.com";
 const STORE: ShopifySite = { brand: "nisantasishoes", sites: { TR: SITE }, defaultGender: "kadin" };
 
 /** The basket discount (whole percent) the theme shows for these tags, or 0. Pure. */
-export const WINTER_PERCENT = 30;
+export const WINTER_PERCENT = 0;
 /** The `indirimNN` values the theme renders; any other NN is ignored by the shop. */
 const THEME_PERCENTS = new Set([5, 10, 20, 25, 30, 40, 50]);
 
@@ -68,6 +76,17 @@ export function seasonPercentFromHtml(html: string): number | null {
   const m = html.match(/Sepette\s*%\s*(\d{1,2})\s*İndirim/i);
   const n = m ? Number(m[1]) : NaN;
   return n >= 1 && n <= 70 ? n : null;
+}
+
+/**
+ * The season's rate from a fetched product page: its label's percent; 0 when
+ * the page is a real product page with no label (the season is off); null when
+ * the page did not load (blocked, empty) and the caller should fall back. Pure.
+ */
+export function seasonPercentFromPage(html: string): number | null {
+  const pct = seasonPercentFromHtml(html);
+  if (pct != null) return pct;
+  return /<meta property="og:type" content="product"/i.test(html) && /<sale-price\b/i.test(html) ? 0 : null;
 }
 
 /** Shelf price (kuruş) → basket price (kuruş), half-up like the shop's own label. Pure. */

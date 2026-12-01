@@ -11,9 +11,17 @@
  * the same product URL, priced by cookie/geo. Each walks the shop's own sale
  * collection, in-stock pass first.
  *
- * Boden US is the generic `/products.json` reader plus a gender fix: Boden
+ * Boden US is the generic Shopify reader plus a gender fix: Boden
  * tags only `stylecode:…`, and the department is the handle prefix
  * (`women-…`, `men-…`, `girls-…`, `boys-…`, `baby-…`).
+ *
+ * It walks the shop's own "Sale — view all" collection, not `/products.json`
+ * (2026-12-01). The whole-catalogue feed still lists retired clearance styles
+ * (`PRICING:CLEARANCE-US`, live variants, nothing in the JSON to tell them
+ * apart) whose pages answer 404: 13 of 30 sampled reduced rows, and quality
+ * flagged 2/5 links broken. `sale-view-all` holds 1,700 reduced styles
+ * (1,647 in stock), none of the 14 dead handles, and 15 of 15 sampled pages
+ * opened.
  */
 import type { ProductRecord } from "../types";
 import type { CountryCode } from "../../../../lib/countries";
@@ -39,7 +47,7 @@ export const SPANX_CA: StorefrontStore = { brand: "spanx", host: "spanx-ca-com.m
 export const listSpanx = (country: CountryCode): Promise<ProductRecord[]> =>
   country === "CA" ? listStorefront(SPANX_CA, country) : listStorefront(SPANX_US, country);
 
-export const BODEN: ShopifyStore = { brand: "boden", sites: { US: "https://us.boden.com" } };
+export const BODEN: ShopifyStore = { brand: "boden", sites: { US: "https://us.boden.com" }, collections: { US: "sale-view-all" } };
 
 /** Boden's department, from the product handle in the URL. Pure. */
 export function bodenGender(url: string): ProductRecord["gender"] {

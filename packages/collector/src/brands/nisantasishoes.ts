@@ -1,7 +1,7 @@
 import type { ProductRecord } from "../types";
 import { getJson, getText } from "../http";
 import { mapShopify } from "./_shopify";
-import { WINTER_PERCENT, basketPercent, basketPrice, seasonPercentFromHtml } from "../../../../lib/live-brands/nisantasishoes";
+import { WINTER_PERCENT, basketPercent, basketPrice, seasonPercentFromPage } from "../../../../lib/live-brands/nisantasishoes";
 
 /**
  * Nişantaşı Shoes — Shopify (`www.nisantasishoes.com`, Istanbul, currency TRY;
@@ -86,8 +86,9 @@ async function seasonPercent(products: any[]): Promise<number> {
     country: "TR",
     headers: { cookie: "localization=TR; cart_currency=TRY" },
   }).catch(() => "");
-  const pct = seasonPercentFromHtml(html);
-  if (pct == null) console.warn(`nisantasishoes: no basket label on ${handle}, using the ${WINTER_PERCENT} % fallback`);
+  // A loaded page with no label means the season is off (0 %), not "use the fallback".
+  const pct = seasonPercentFromPage(html);
+  if (pct == null) console.warn(`nisantasishoes: ${handle} did not load as a product page, using the ${WINTER_PERCENT} % fallback`);
   return pct ?? WINTER_PERCENT;
 }
 
