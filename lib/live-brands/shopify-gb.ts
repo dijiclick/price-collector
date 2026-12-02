@@ -33,7 +33,9 @@ export const SHOPIFY_GB: ShopifySite[] = [
   { brand: "publicdesire", sites: { GB: "https://www.publicdesire.com" }, defaultGender: "kadin" },
   // Phone and tablet cases are most of its catalogue; the feed is for fashion.
   { brand: "skinnydip", sites: { GB: "https://www.skinnydiplondon.com" }, defaultGender: "kadin", skipTitle: /\b(iphone|phone|airpods?|ipad|macbook|laptop|samsung|magsafe)\b/i },
-  { brand: "tala", sites: { GB: "https://www.wearetala.com" }, defaultGender: "kadin" },
+  // 2026-12-02: the sale ended (0 of 1,246 products carry a compare-at), so
+  // 5 runs collected nothing and the old sale rows stayed -> full-price top-up.
+  { brand: "tala", sites: { GB: "https://www.wearetala.com" }, defaultGender: "kadin", fullPriceTopUp: true },
   { brand: "sisterjane", sites: { GB: "https://www.sisterjane.com" }, defaultGender: "kadin" },
   // Bundles and gift-with-purchase rows price against the sum of the parts.
   { brand: "abbottlyon", sites: { GB: "https://www.abbottlyon.com" }, defaultGender: "kadin", skipTitle: /\b(bundle|gwp|gift with purchase|sets?|add-?on)\b/i },

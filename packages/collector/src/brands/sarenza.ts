@@ -65,6 +65,8 @@ export const SARENZA_MARKETS: Partial<Record<CountryCode, { site: string; locale
 };
 
 const SALE_CATEGORIES = ["soldes", "blackfriday", "promo"];
+/** Below this many in-stock reduced rows, full-price rows seen on the walk are kept too. */
+const FULL_PRICE_BELOW = 300;
 const WALKS: { genderRefine: string; target: number; pages: number }[] = [
   { genderRefine: "624", target: 1100, pages: 22 },
   { genderRefine: "625", target: 300, pages: 6 },
@@ -100,15 +102,19 @@ export interface SarenzaHit {
 
 const GENDER: Record<string, ProductRecord["gender"]> = { "1": "kadin", "2": "erkek", "3": "cocuk" };
 
-/** One search hit → a record, or null unless it carries a struck price above the price. Pure. */
-export function mapSarenza(h: SarenzaHit, country: CountryCode): ProductRecord | null {
+/**
+ * One search hit → a record, or null unless it carries a struck price above
+ * the price (with `fullPrice`, an unreduced hit maps with `listPrice: null`). Pure.
+ */
+export function mapSarenza(h: SarenzaHit, country: CountryCode, fullPrice = false): ProductRecord | null {
   const mk = SARENZA_MARKETS[country];
   const x = h.c_extraInfo;
   const id = h.productId;
   if (!mk || !x || !id || !h.productName || x.c_hasMultiplePrice) return null;
   const price = x.price ?? NaN;
   const was = x.c_crossedPrice ?? NaN;
-  if (!(price > 0) || !(was > price)) return null;
+  const struck = was > price;
+  if (!(price > 0) || (!struck && !fullPrice)) return null;
   if (h.currency && h.currency !== mk.currency) return null;
   const rp = h.representedProduct ?? {};
   const maker = rp.c_brand?.trim() || null;
@@ -135,7 +141,7 @@ export function mapSarenza(h: SarenzaHit, country: CountryCode): ProductRecord |
     imageUrl: img,
     images: cleanGallery([img], img),
     price: toMinor(price),
-    listPrice: toMinor(was),
+    listPrice: struck ? toMinor(was) : null,
     currency: mk.currency,
     inStock: sizes.length ? sizes.some((s) => s.availability === "in_stock") : h.orderable !== false,
     category: names.length > 1 ? names.slice(1).join(" > ") : null,
@@ -204,6 +210,8 @@ export async function listSarenza(
       getJson<SearchResp>(url, { country, retries: 2, timeoutMs: 40_000, headers: { Authorization: `Bearer ${token}`, "Accept-Language": mk.locale } }));
   const token = await getToken(mk.site);
   const byId = new Map<string, ProductRecord>();
+  /** In-stock unreduced hits seen on the way (the sale shelves keep them listed between events). */
+  const full = new Map<string, ProductRecord>();
   let calls = 0;
   let outOfTime = false;
   const t0 = Date.now();
@@ -229,7 +237,12 @@ export async function listSarenza(
         const hits = j.hits ?? [];
         for (const h of hits) {
           const r = mapSarenza(h, country);
-          if (!r || byId.has(r.externalId)) continue;
+          if (!r) {
+            const f = mapSarenza(h, country, true);
+            if (f?.inStock && !full.has(f.externalId)) full.set(f.externalId, f);
+            continue;
+          }
+          if (byId.has(r.externalId)) continue;
           byId.set(r.externalId, r);
           got++;
         }
@@ -239,7 +252,12 @@ export async function listSarenza(
     }
   }
   const all = [...byId.values()];
-  const out = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
-  console.log(`sarenza/${country}: ${calls} search pages, ${all.length} reduced, kept ${out.length}${outOfTime ? " (time budget spent)" : ""}`);
+  let out = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  // Between events (BE 2026-12-02: Black Friday over, 1,400 hits walked, none
+  // struck) the run would be empty and trip the zero-rows alarm. Keep the
+  // in-stock full-price rows already read, so a later markdown is a real drop.
+  const topUp = out.filter((r) => r.inStock).length < FULL_PRICE_BELOW ? [...full.values()].filter((r) => !byId.has(r.externalId)) : [];
+  out = [...out, ...topUp].slice(0, CAP);
+  console.log(`sarenza/${country}: ${calls} search pages, ${all.length} reduced, kept ${out.length}${topUp.length ? ` (${topUp.length} full-price top-up)` : ""}${outOfTime ? " (time budget spent)" : ""}`);
   return out;
 }

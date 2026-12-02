@@ -36,7 +36,9 @@ const PAGE_SIZE = 200;
 const MAX_PAGES = 20;
 const CAP = 1500;
 const PAUSE_MS = 600;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+let sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Test hook: skip the politeness pause. */
+export const _setSleep = (fn: (ms: number) => Promise<void>) => { sleep = fn; };
 
 /** Beauty category ids (top level or sub-tree root) → gender when it says so. */
 export const BEAUTY: Record<number, ProductRecord["gender"] | undefined> = {
@@ -104,7 +106,9 @@ export async function listTigota(country: CountryCode): Promise<ProductRecord[]>
   const byId = new Map<string, ProductRecord>();
   let pages = 1;
   for (let page = 1; page <= pages; page++) {
-    if (page > MAX_PAGES) throw new Error(`tigota/${country}: ${pages} pages exceed the budget (${MAX_PAGES})`);
+    // Black Week grew Offerte online to 21 pages (4,102 items) and the old
+    // "refuse past 20 pages" lost the whole run; stop once the cap is held.
+    if (page > MAX_PAGES) break;
     if (page > 1) await sleep(PAUSE_MS);
     const d = await getJson<any>(API, {
       method: "POST",
@@ -120,6 +124,7 @@ export async function listTigota(country: CountryCode): Promise<ProductRecord[]>
       const r = mapTigota(p, country);
       if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
     }
+    if ([...byId.values()].filter((r) => r.inStock).length >= CAP) break;
   }
   const all = [...byId.values()];
   return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);

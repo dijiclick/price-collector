@@ -19,6 +19,11 @@
  *   category/subCategory codes, brand), `data-variation-attributes` (colours,
  *   and sizes with `isOutOfStock` / `ATS` stock counts), `data-available`.
  * - One tile = one colour (its own `pid`).
+ * - Between sales (2026-12-02: OVS_Midseasonsales went to 0 and no tile in
+ *   the store carries a `list` price, promos are multibuys) the run would be
+ *   empty and trip the zero-rows alarm for 8 runs. As Gullfunn/COS do, a thin
+ *   sale is topped up with in-stock FULL-PRICE colours from the women's and
+ *   men's trees (`listPrice: null`), so a later markdown is a real drop.
  */
 import { cleanGallery, type ProductRecord, type SizeVariant } from "../types";
 import { getText } from "../http";
@@ -33,7 +38,15 @@ const PAGE = 24;
 const MAX_PAGES = Number(process.env.OVS_MAX_PAGES ?? 60);
 const CAP = 1500;
 const PAUSE_MS = 2500;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+let sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Test hook: skip the politeness pause. */
+export const _setSleep = (fn: (ms: number) => Promise<void>) => { sleep = fn; };
+/** Whole-catalogue trees read for the full-price top-up (women 5,438, men 2,520 colours). */
+export const FULL_CGIDS = ["OVS_Donna", "OVS_Uomo"];
+/** Top up when the sale holds fewer in-stock rows than this. */
+const TOPUP_BELOW = 300;
+/** Pages per tree for the top-up (24 tiles a page → ≤ ~480 rows, ~20 requests). */
+const FULL_PAGES = 10;
 
 const decode = (s: string): string =>
   s
@@ -71,14 +84,16 @@ export function sectionOf(macro: unknown): ProductRecord["gender"] {
   return null;
 }
 
-/** Map one tile (deals only). Pure. */
-export function mapOvsTile(tile: string, country: CountryCode = "IT"): ProductRecord | null {
+/** Map one tile (deals only, unless `fullPrice` — then `listPrice` is null when nothing is struck). Pure. */
+export function mapOvsTile(tile: string, country: CountryCode = "IT", fullPrice = false): ProductRecord | null {
   const pid = tile.match(/data-pid="([^"]+)"/)?.[1];
   const price = attrJson(tile, "data-price");
   const a = attrJson(tile, "data-analytics-attributes") ?? {};
   const sales = Number(price?.sales?.value);
   const list = Number(price?.list?.value);
-  if (!pid || !Number.isFinite(sales) || sales <= 0 || !Number.isFinite(list) || list <= sales) return null;
+  if (!pid || !Number.isFinite(sales) || sales <= 0) return null;
+  const struck = Number.isFinite(list) && list > sales;
+  if (!struck && !fullPrice) return null;
   const title = decode(tile.match(/\btitle="([^"]+)"/)?.[1] ?? "").trim();
   const href = tile.match(/href="([^"]*\/p\/[^"]+\.html)"/)?.[1];
   if (!title || !href) return null;
@@ -109,7 +124,7 @@ export function mapOvsTile(tile: string, country: CountryCode = "IT"): ProductRe
     imageUrl: images?.[0] ?? null,
     images,
     price: toMinor(sales),
-    listPrice: toMinor(list),
+    listPrice: struck ? toMinor(list) : null,
     currency: String(price?.sales?.currency ?? "EUR"),
     inStock: available === "true" && (sizes.length === 0 || sizes.some((s) => s.availability !== "out_of_stock")),
     category: cat || null,
@@ -157,5 +172,28 @@ export async function listOvs(country: CountryCode): Promise<ProductRecord[]> {
     }
   }
   const all = [...byId.values()];
-  return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  const sale = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  if (sale.filter((r) => r.inStock).length >= TOPUP_BELOW) return sale;
+
+  // Thin or no sale: top up with in-stock full-price colours (see the header).
+  const full: ProductRecord[] = [];
+  for (let page = 1; page <= FULL_PAGES; page++) {
+    let empty = 0;
+    for (const cgid of FULL_CGIDS) {
+      if (requests++ > 0) await sleep(PAUSE_MS);
+      const html = await getText(gridUrl(cgid, page), {
+        country,
+        timeoutMs: 60_000,
+        headers: { "X-Requested-With": "XMLHttpRequest", Accept: "text/html, */*; q=0.01", "Accept-Language": "en-IT,en;q=0.9,it;q=0.8" },
+      });
+      const tiles = splitTiles(html);
+      if (!tiles.length) empty++;
+      for (const t of tiles) {
+        const r = mapOvsTile(t, country, true);
+        if (r && r.inStock && !byId.has(r.externalId)) { byId.set(r.externalId, r); full.push(r); }
+      }
+    }
+    if (empty === FULL_CGIDS.length) break;
+  }
+  return [...sale, ...full].slice(0, CAP);
 }
