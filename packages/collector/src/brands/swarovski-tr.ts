@@ -189,22 +189,42 @@ async function readListing(build: SpeedKitBuild, inStock: boolean) {
 
 const off = (r: ProductRecord) => (r.listPrice! - r.price) / r.listPrice!;
 
-/** Every tile of one listing's in-stock facet; throws rather than return part of it. */
-async function walkInStock(build: SpeedKitBuild, whole: boolean, run?: string): Promise<ProductRecord[]> {
+/**
+ * Soft per-run deadline. By late 2026 Baqend's cache had rotted: fresh copies
+ * 400 ~most of the time and plain copies are patchy per page (on 2026-12-02 the
+ * TR outlet served pages 0,3,4 but 400'd 1,2), so the old strict walk — which
+ * demanded a clean >=99% snapshot and threw "partial walk refused" otherwise —
+ * failed every run and the market came back empty. The walk now keeps whatever
+ * pages Baqend serves (plain first, a few fresh retries per page) and stops
+ * starting work past this mark; the collector only delists once a smaller count
+ * holds several runs, so a partial walk is safe.
+ */
+const DEADLINE_MS = Number(process.env.SWAROVSKI_TR_DEADLINE_MS ?? 180_000);
+
+/** As many tiles of one listing's in-stock facet as Baqend will serve. Tolerant: skips pages it refuses. */
+async function walkInStock(build: SpeedKitBuild, whole: boolean, deadline: number): Promise<{ rows: ProductRecord[]; total: number; got: number; missed: number }> {
   const what = whole ? "catalogue" : "outlet";
   const rows: ProductRecord[] = [];
   const ids = new Set<string>();
   let pages = 1;
   let total = 0;
+  let missed = 0;
   for (let page = 0; page < pages; page++) {
-    if (page > 0) await sleep(PAUSE_MS);
-    const html = await fetchListing(page, build, true, whole, run);
-    if (html == null) throw new Error(`swarovski/TR: ${what} page ${page} never served (build ${build.bqcv}/${build.bqsk}) — partial walk refused`);
+    if (page > 0) {
+      if (Date.now() > deadline) { missed++; continue; }
+      await sleep(PAUSE_MS);
+    }
+    const html = await fetchListing(page, build, true, whole);
+    if (html == null) {
+      // Page 0 carries the result count; without it we cannot size the walk.
+      if (page === 0) throw new Error(`swarovski/TR: ${what} page 0 never served (build ${build.bqcv}/${build.bqsk})`);
+      missed++;
+      continue;
+    }
     if (page === 0) {
       total = trResultCount(html);
       if (total <= 0) throw new Error(`swarovski/TR: no result count on the ${what} (build ${build.bqcv}/${build.bqsk})`);
-      pages = Math.ceil(total / PAGE);
-      if (pages > CATALOGUE_MAX_PAGES) throw new Error(`swarovski/TR: ${pages} ${what} pages, over ${CATALOGUE_MAX_PAGES}`);
+      pages = Math.min(CATALOGUE_MAX_PAGES, Math.ceil(total / PAGE));
     }
     for (const r of parseTrPage(html, { fullPrice: true })) {
       if (ids.has(r.externalId)) continue;
@@ -212,37 +232,29 @@ async function walkInStock(build: SpeedKitBuild, whole: boolean, run?: string): 
       rows.push(r);
     }
   }
-  if (ids.size < total * 0.99) throw new Error(`swarovski/TR: ${ids.size} of ${total} in-stock ${what} tiles — partial walk refused`);
-  return rows;
-}
-
-/**
- * The cached walk first; when it comes back short (stale pages from different
- * hours repeat some ids and skip others: 514 of 523 on 10-20) or a page is
- * never served, the facet is walked again with one cache-buster on every
- * request, so it is a single fresh snapshot. Fresh copies 400 more often
- * (3 of 6 on probe 39124363303), which is why they are the retry, not the default.
- */
-async function walkTwice(build: SpeedKitBuild, whole: boolean): Promise<ProductRecord[]> {
-  try {
-    return await walkInStock(build, whole);
-  } catch (err) {
-    console.warn(`${(err as Error).message}; walking it again on fresh copies`);
-    return walkInStock(build, whole, `w${Date.now().toString(36)}`);
-  }
+  if (missed) console.warn(`swarovski/TR: ${ids.size} of ${total} in-stock ${what} tiles (${missed} pages Baqend refused)`);
+  return { rows, total, got: ids.size, missed };
 }
 
 /**
  * The whole in-stock shop: the outlet's in-stock facet (its markdowns, as
  * before) plus the `Kategoriler` root's — the root does NOT list the outlet
  * (519 of 520 stored outlet rows are absent from it), so both are walked.
- * An id in both keeps its outlet row.
+ * An id in both keeps its outlet row. Whatever Baqend serves within the
+ * deadline is kept; the run fails only when nothing at all came back.
  */
 export async function listProducts(): Promise<ProductRecord[]> {
   const build = await speedKitBuild();
+  const deadline = Date.now() + DEADLINE_MS;
   const byId = new Map<string, ProductRecord>();
-  for (const r of await walkTwice(build, false)) byId.set(r.externalId, r);
-  for (const r of await walkTwice(build, true)) if (!byId.has(r.externalId)) byId.set(r.externalId, r);
+  const outlet = await walkInStock(build, false, deadline);
+  for (const r of outlet.rows) byId.set(r.externalId, r);
+  // The catalogue walk is the larger one; only start it if there is time left.
+  if (Date.now() < deadline) {
+    const cat = await walkInStock(build, true, deadline);
+    for (const r of cat.rows) if (!byId.has(r.externalId)) byId.set(r.externalId, r);
+  }
+  if (byId.size === 0) throw new Error(`swarovski/TR: no products served by Baqend (build ${build.bqcv}/${build.bqsk})`);
   if (byId.size > CATALOGUE_CAP) throw new Error(`swarovski/TR: ${byId.size} products, over the cap of ${CATALOGUE_CAP}`);
   const all = [...byId.values()];
   return [...all.filter((r) => r.listPrice != null).sort((a, z) => off(z) - off(a)), ...all.filter((r) => r.listPrice == null)];

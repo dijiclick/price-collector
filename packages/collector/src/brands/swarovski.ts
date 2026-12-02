@@ -56,7 +56,17 @@ const MAX_PAGES = 25;
 const CAP = Number(process.env.SWAROVSKI_MAX_PRODUCTS ?? 1500);
 const TIMEOUT = 30_000;
 /** Fresh copies tried after a 400 — each fails fast (~0.3 s), ~1 in 4 succeeds. */
-const FRESH_TRIES = 8;
+const FRESH_TRIES = Number(process.env.SWAROVSKI_FRESH_TRIES ?? 4);
+/**
+ * Soft per-market deadline. Baqend's cache rotted through late 2026 — plain
+ * copies 400 for whole markets (US served nothing on 2026-12-02) and fresh
+ * copies answer ~1 in 4, so a full walk on 8 retries/page blew past the
+ * collector's 300 s brand ceiling and the whole market came back empty
+ * ("aborted due to timeout"). The walk now stops starting work past this mark
+ * and returns the pages Baqend did serve; the collector's sweep already waits
+ * for a smaller count to hold several runs before delisting, so partial is safe.
+ */
+const DEADLINE_MS = Number(process.env.SWAROVSKI_DEADLINE_MS ?? 180_000);
 const AE_HOST = "https://www.swarovski.ae";
 const AE_PAGE = 300;
 const IMAGE_WIDTH = "w_800";
@@ -240,7 +250,7 @@ function fetchListing(country: CountryCode, locale: string, page: number, build:
 }
 
 /** Every page of one listing (all of it, or the in-stock facet). */
-async function readListing(country: CountryCode, locale: string, build: SpeedKitBuild, inStock: boolean) {
+async function readListing(country: CountryCode, locale: string, build: SpeedKitBuild, inStock: boolean, deadline = Infinity) {
   const rows: ProductRecord[] = [];
   const ids = new Set<string>();
   let pages = MAX_PAGES;
@@ -248,6 +258,9 @@ async function readListing(country: CountryCode, locale: string, build: SpeedKit
   /** Pages inside the reported total that Baqend never served (skipped, not the end). */
   let missed = 0;
   for (let page = 0; page < pages; page++) {
+    // Out of time: return the pages Baqend served rather than let the brand
+    // ceiling abort the whole market. Page 0 still runs so a market is tried.
+    if (page > 0 && Date.now() > deadline) { missed++; continue; }
     const html = await fetchListing(country, locale, page, build, inStock);
     if (html == null) {
       // Past page 0 the result count says how many pages exist, so a refused
@@ -269,8 +282,9 @@ async function readListing(country: CountryCode, locale: string, build: SpeedKit
 
 async function listCom(country: CountryCode, locale: string): Promise<ProductRecord[]> {
   const build = await speedKitBuild();
+  const deadline = Date.now() + DEADLINE_MS;
   // Stock first: a facet failure leaves every row "in stock" rather than losing the market.
-  let stocked = await readListing(country, locale, build, true).catch((err) => {
+  let stocked = await readListing(country, locale, build, true, deadline).catch((err) => {
     console.warn(`swarovski/${country}: in-stock facet failed (${(err as Error).message})`);
     return null;
   });
@@ -280,7 +294,7 @@ async function listCom(country: CountryCode, locale: string): Promise<ProductRec
     console.warn(`swarovski/${country}: in-stock facet incomplete (${stocked.ids.size} tiles, ${stocked.missed} pages refused), stock left unknown`);
     stocked = null;
   }
-  const all = await readListing(country, locale, build, false);
+  const all = await readListing(country, locale, build, false, deadline);
   const byId = new Map<string, ProductRecord>();
   for (const r of [...(stocked?.rows ?? []), ...all.rows]) {
     if (byId.has(r.externalId)) continue;
