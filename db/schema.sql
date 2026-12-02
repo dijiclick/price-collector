@@ -29,13 +29,13 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS content_hash TEXT;
 -- Classified from the name like product_type, because the brands' own category
 -- field cannot carry a taxonomy — see PRODUCT_SUBTYPES in lib/productTypes.ts.
 ALTER TABLE products ADD COLUMN IF NOT EXISTS product_subtype TEXT;
-CREATE INDEX IF NOT EXISTS products_subtype_idx ON products(product_subtype);
+-- Dropped 2026-12-02 (~1 scan/day each over 36 days, ~670 MB of index writes on every non-HOT products update while the box sat at 60% iowait): products_subtype_idx. Never re-add a products index here without checking pg_stat_user_indexes: the collector applies this file every run and a plain CREATE INDEX locks products for minutes.
 
 -- Colour families the product is sold in (lib/colors.ts): the feed's colour
 -- filter matches any-of. Derived at write time from the colour field, the
 -- colour list in variants, and — failing both — the product name.
 ALTER TABLE products ADD COLUMN IF NOT EXISTS color_families TEXT[];
-CREATE INDEX IF NOT EXISTS products_color_families_idx ON products USING GIN (color_families);
+-- Dropped 2026-12-02 (~1 scan/day each over 36 days, ~670 MB of index writes on every non-HOT products update while the box sat at 60% iowait): products_color_families_idx. Never re-add a products index here without checking pg_stat_user_indexes: the collector applies this file every run and a plain CREATE INDEX locks products for minutes.
 
 -- Barcodes printed on the physical tags (EAN-13/UPC). An ARRAY because brands
 -- issue one per size — a shopper scans the tag of the size in their hand, not a
@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS watchlist (
 
 ALTER TABLE events ADD COLUMN IF NOT EXISTS notified_at TIMESTAMPTZ;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS product_type TEXT;
-CREATE INDEX IF NOT EXISTS idx_products_type ON products(product_type);
+-- Dropped 2026-12-02 (~1 scan/day each over 36 days, ~670 MB of index writes on every non-HOT products update while the box sat at 60% iowait): idx_products_type. Never re-add a products index here without checking pg_stat_user_indexes: the collector applies this file every run and a plain CREATE INDEX locks products for minutes.
 ALTER TABLE products ADD COLUMN IF NOT EXISTS variants JSONB;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS group_key TEXT;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS color_name TEXT;
@@ -135,7 +135,7 @@ CREATE INDEX IF NOT EXISTS idx_push_watch_product ON push_watch (product_id);
 -- can't recover this (it holds product types / collection names), so only the
 -- adapter, which knows which section tree it walked, can set it.
 ALTER TABLE products ADD COLUMN IF NOT EXISTS gender TEXT;
-CREATE INDEX IF NOT EXISTS idx_products_gender ON products (gender) WHERE gender IS NOT NULL;
+-- Dropped 2026-12-02 (~1 scan/day each over 36 days, ~670 MB of index writes on every non-HOT products update while the box sat at 60% iowait): idx_products_gender. Never re-add a products index here without checking pg_stat_user_indexes: the collector applies this file every run and a plain CREATE INDEX locks products for minutes.
 
 -- Optional accounts. Everything in the app works without one; signing in only
 -- unties the tracked list from a single phone, so nothing here is on the read
