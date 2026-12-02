@@ -62,6 +62,11 @@ interface Brand {
   pages: [ref: string, gender: Gender][];
   /** Whole-catalogue pages, walked at full price when every sale page is empty. */
   full?: [ref: string, gender: Gender][];
+  /**
+   * Fewer reduced rows than this is the tail of a finished sale, not a sale:
+   * keep them and walk `full` after them (default 1 = only an empty sale).
+   */
+  minSale?: number;
   pageSize: number;
 }
 
@@ -87,6 +92,10 @@ export const HMGROUP: Record<HmGroupSlug, Brand> = {
       IT: { mk: "it", path: "it-it", locale: "it-IT" }, NL: { mk: "nl", path: "en-nl" },
       SE: { mk: "se", path: "sv-se", locale: "sv-SE" }, DK: { mk: "dk", path: "en-dk" },
       IE: EU("ie", "en-ie"), BE: EU("eu"), PT: EU("eu"), FI: EU("eu"),
+      // US (2026-12-02, via listHmGroupUs): same BFF, same `statuses_us` filter.
+      // Black Friday ended and the filter fell 869 -> 1 straggler while the
+      // catalogue lists 2,119 at full price — the US needs the same fallback.
+      US: { mk: "us", path: "en-us" },
     },
     pages: [],
     pageSize: 500,
@@ -134,7 +143,14 @@ export const HMGROUP: Record<HmGroupSlug, Brand> = {
       SE: { mk: "se", path: "sv-se", locale: "sv-SE" }, DK: { mk: "dk", path: "en-dk" },
       IE: EU("eu"), BE: EU("eu"), PT: EU("eu"), FI: EU("eu"),
     },
-    pages: [["/women/sale", "kadin"], ["/men/sale", "erkek"]],
+    // 2026-12-02: Black Friday moved the markdowns to "Last chance" — the sale
+    // pages kept 1-3 stragglers in every market (DE 248 -> 3 rows, 4 runs)
+    // while /women/last-chance lists 889 and /men/last-chance 253, every one
+    // reduced (GB 309 + 62; FR 2, its sale period is legally closed).
+    pages: [["/women/sale", "kadin"], ["/men/sale", "erkek"], ["/women/last-chance", "kadin"], ["/men/last-chance", "erkek"]],
+    // The stragglers alone held the whole crawl at 1-3 rows (FR, and any market
+    // between sales): below this, walk view-all at full price after them.
+    minSale: COS_MIN_SALE,
     // France's sale ended on 2026-10-26 (French law fixes the sale periods):
     // both sale pages answer 0 while FR women's view-all lists 2,630 rows.
     full: [["/women/view-all", "kadin"], ["/men/view-all", "erkek"]],
@@ -394,7 +410,7 @@ export async function listHmGroup(slug: HmGroupSlug, country: CountryCode): Prom
     // price, as COS does: the old markdowns reprice and the next sale shows up
     // as price drops on rows we already hold.
     for (const keepFull of [false, true]) {
-      if (keepFull && (byId.size || !b.full)) break;
+      if (keepFull && (byId.size >= (b.minSale ?? 1) || !b.full)) break;
       if (keepFull) cap = CAP_FULL;
       for (const [ref, gender] of keepFull ? b.full! : b.pages) {
         for (let skip = 0; requests < MAX_REQ && byId.size < cap * 2; skip += b.pageSize) {

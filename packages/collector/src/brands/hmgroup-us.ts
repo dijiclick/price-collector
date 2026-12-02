@@ -17,6 +17,7 @@ import { cleanGallery, type ProductRecord, type SizeVariant } from "../types";
 import { getJson } from "../http";
 import { toMinor } from "../normalize";
 import type { CountryCode } from "../../../../lib/countries";
+import { listHmGroup } from "./hmgroup";
 
 export type HmGroupUsSlug = "cos" | "stories";
 
@@ -124,6 +125,12 @@ export function mapStoriesUs(p: any): ProductRecord | null {
 
 export async function listHmGroupUs(slug: HmGroupUsSlug, country: CountryCode = "US"): Promise<ProductRecord[]> {
   if (country !== "US") return [];
+  // COS US (2026-12-02): the sale filter fell 869 -> 1 when Black Friday ended
+  // (6 runs at 1 row), leaving the old markdowns live. hmgroup.ts already
+  // handles a finished COS sale — straggler rows first, then the whole
+  // catalogue at full price — so the US goes through it too. (cosUsUrl and
+  // mapCosUs above build the same url and row.)
+  if (slug === "cos") return listHmGroup("cos", "US");
   const byId = new Map<string, ProductRecord>();
   const add = (r: ProductRecord | null) => {
     if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
@@ -133,21 +140,12 @@ export async function listHmGroupUs(slug: HmGroupUsSlug, country: CountryCode = 
     if (req++) await sleep(600);
     return getJson<any>(url, { country, headers: APP_HEADERS });
   };
-  if (slug === "cos") {
-    for (let off = 0; req < MAX_REQ; off += COS_US_PAGE) {
-      const d = await get(cosUsUrl(off));
+  for (const ref of STORIES_REFS) {
+    for (let skip = 0; req < MAX_REQ && byId.size < CAP * 2; skip += STORIES_US_PAGE) {
+      const d = await get(storiesUsUrl(ref, skip));
       const rows: any[] = d?.data?.products ?? [];
-      rows.forEach((p) => add(mapCosUs(p)));
-      if (!rows.length || off + COS_US_PAGE >= (d?.data?.pagination?.totalProducts ?? 0)) break;
-    }
-  } else {
-    for (const ref of STORIES_REFS) {
-      for (let skip = 0; req < MAX_REQ && byId.size < CAP * 2; skip += STORIES_US_PAGE) {
-        const d = await get(storiesUsUrl(ref, skip));
-        const rows: any[] = d?.data?.products ?? [];
-        rows.forEach((p) => add(mapStoriesUs(p)));
-        if (!rows.length || skip + STORIES_US_PAGE >= (d?.data?.pagination?.totalProducts ?? 0)) break;
-      }
+      rows.forEach((p) => add(mapStoriesUs(p)));
+      if (!rows.length || skip + STORIES_US_PAGE >= (d?.data?.pagination?.totalProducts ?? 0)) break;
     }
   }
   const all = [...byId.values()];
