@@ -158,11 +158,14 @@ export const CATALOGUE_MARKETS: readonly string[] = ACTIVE_COUNTRIES;
 export const catalogueMarket = (country: string): boolean => CATALOGUE_MARKETS.includes(country);
 
 /**
- * The catalogue upsert writes a row only when something a reader sees changed,
- * or its `last_seen` is 12 h behind. Every sweep re-stamps last_seen on every
- * product, so an unconditional upsert would rewrite all ~1.7M rows on each run
+ * The catalogue AND feed upserts write a row only when something a reader sees
+ * changed, or its `last_seen` is 12 h behind. Every sweep re-stamps last_seen on
+ * every product, so an unconditional upsert would rewrite every row on each run
  * on a disk already busy while the collector writes. 12 h keeps last_seen well
- * inside the 48 h freshness gate.
+ * inside the 48 h freshness gate (FRESH). The feed upsert had no such guard until
+ * 2026-12-02: it rewrote ~200M feed rows in 36 days and, with the products churn,
+ * drove WAL to ~260 GB/day and the box to 60% iowait (API queries hit the 10 s
+ * timeout).
  */
 const CATALOGUE_CHANGED = `WHERE f.last_seen < EXCLUDED.last_seen - interval '12 hours'
   OR (f.name, f.url, f.image_url, f.current_price, f.current_list_price, f.in_stock, f.product_type,
@@ -193,6 +196,7 @@ export const REFRESH_FEED_BRAND_SQL = `
     INSERT INTO feed_items AS f (${FEED_COLS.join(", ")})
     SELECT ${FEED_COLS.join(", ")} FROM src
     ON CONFLICT (id) DO UPDATE SET ${upsertSet}
+    ${CATALOGUE_CHANGED}
     RETURNING 1
   ),
   gone AS (
@@ -221,6 +225,7 @@ export const REFRESH_FEED_IDS_SQL = `
     INSERT INTO feed_items AS f (${FEED_COLS.join(", ")})
     SELECT ${FEED_COLS.join(", ")} FROM src
     ON CONFLICT (id) DO UPDATE SET ${upsertSet}
+    ${CATALOGUE_CHANGED}
     RETURNING 1
   ),
   gone AS (
