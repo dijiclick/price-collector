@@ -64,14 +64,30 @@ function genderOf(division: string): ProductRecord["gender"] {
   return null;
 }
 
+/** "€40,-" / "€19,99" / "€1.299,-" → 40 / 19.99 / 1299. Pure. */
+export function wefashionAmount(text: string): number {
+  const m = text.replace(/\s/g, "").match(/(\d[\d.]*)(?:,(\d{2}|-))?/);
+  if (!m) return NaN;
+  const whole = Number(m[1].replace(/\./g, ""));
+  return m[2] && m[2] !== "-" ? whole + Number(m[2]) / 100 : whole;
+}
+
 /** One tile → a record, or null when it carries no struck price or a "vanaf" range. Pure. */
 export function mapWefashionTile(tile: string, country: CountryCode = "NL"): ProductRecord | null {
   if (/class="price__from-label"/.test(tile)) return null;
   const head = tile.slice(0, tile.indexOf(">") + 1);
   const ga = jsonOf<any>(attrOf(head, "data-gtm-item-GA4") ?? "")?.ecommerce?.items?.[0] ?? {};
   const id = attrOf(head, "data-product-id") ?? (typeof ga.item_option_id === "string" ? ga.item_option_id : null);
-  const was = parseFloat(tile.match(/price__price--is-crossed-out[^"]*"\s+data-value="([0-9.]+)"/)?.[1] ?? String(ga.original_price ?? ""));
-  const price = parseFloat(tile.match(/price__price--is-on-sale"\s+data-value="([0-9.]+)"/)?.[1] ?? String(ga.price ?? ""));
+  // NL strikes the original (`--is-crossed-out`). BE since 2026-12 prints it as
+  // `--is-sper` and leaves the sale span's data-value (and the GA4 JSON, and
+  // Product-Variation's `sales`) at that same original — the price charged is
+  // only in the sale span's TEXT ("€40,-", = Product-Variation's `sperPrice`;
+  // the same style is €40 struck from €55 on the NL site).
+  const was = parseFloat(tile.match(/price__price--is-(?:crossed-out|sper)[^"]*"\s+data-value="([0-9.]+)"/)?.[1] ?? String(ga.original_price ?? ""));
+  const saleSpan = tile.match(/price__price--is-on-sale"\s+data-value="([0-9.]+)"[^>]*>\s*([^<]*?)\s*</);
+  const shown = saleSpan ? wefashionAmount(decodeEntities(saleSpan[2])) : NaN;
+  const dataValue = parseFloat(saleSpan?.[1] ?? String(ga.price ?? ""));
+  const price = Number.isFinite(shown) && shown > 0 && !(shown > dataValue) ? shown : dataValue;
   if (!id || !Number.isFinite(price) || price <= 0 || !Number.isFinite(was) || was <= price) return null;
   const href = tile.match(/<a href="([^"]+)" class="product-tile__link"/)?.[1];
   const name = decodeEntities(tile.match(/<h4 class="product-tile__name">([^<]*)<\/h4>/)?.[1] ?? "").trim();

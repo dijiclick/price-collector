@@ -188,6 +188,8 @@ const VARIATION_REFUSALS = 3;
 const EMPTY_RETRY_MS = 1500;
 const CAP = 1500;
 const PAUSE_MS = 500;
+/** Wait before asking the next host of the pool after a refusal. */
+const HOST_SWITCH_MS = 400;
 /** Past this, colour-range calls stop (the brand limit is 300 s). */
 const BUDGET_MS = Number(process.env.MK_BUDGET_MS ?? 200_000);
 /** Per call: a 200-tile page is ~4.5 MB; a Product-Variation answer is small. */
@@ -237,10 +239,12 @@ async function fetchText(url: string, country: CountryCode, xhr = false): Promis
   if (xhr) headers["X-Requested-With"] = "XMLHttpRequest";
   const hostCount = 1 + (MK_MARKETS[country]?.mirrors?.length ?? 0);
   const first = lastGood.get(country) ?? 0;
-  // GB/CH/AU walk a 7-host pool (both fronting groups); try enough of it that a
-  // call spans Cloudflare and Akamai hosts (the euro markets too, since 11-01).
-  // The .com markets keep 3.
-  const urls = attemptUrls(url, country, hostCount > 1 ? Math.min(hostCount, 5) : 3, first);
+  // GB/CH/AU and the euro markets walk the WHOLE 7-host pool. It used to stop
+  // after 5, and on 2026-12-02 the only host a runner was served on was the
+  // 7th (.es, Cloudflare; .de/.fr/.it/.eu/.co.uk Akamai 403, .global 429 —
+  // probe 46860234027), so CH/IT failed 11 runs in a row and FR/GB/AU/DE one
+  // in two without ever asking it. The .com markets keep 3 tries of one host.
+  const urls = attemptUrls(url, country, hostCount > 1 ? hostCount : 3, first);
   let lastErr: unknown;
   for (let attempt = 0; attempt < urls.length; attempt++) {
     try {
@@ -249,8 +253,10 @@ async function fetchText(url: string, country: CountryCode, xhr = false): Promis
       return text;
     } catch (err) {
       lastErr = err;
-      // An edge's 429 challenge: back off, and move to the next host if there is one.
-      if (attempt < urls.length - 1) await sleep(1500 * (attempt + 1));
+      // A refusal is the edge's verdict on this runner for that host: the next
+      // host needs no long wait (an Akamai 403 comes back in ~0.2 s), the same
+      // host asked again does.
+      if (attempt < urls.length - 1) await sleep(hostCount > 1 ? HOST_SWITCH_MS : 1500 * (attempt + 1));
     }
   }
   throw lastErr;

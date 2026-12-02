@@ -38,9 +38,9 @@ const DETAIL_BATCH = 10; // root-field limit is between 10 and 20
 const DETAIL_REQUESTS = Number(process.env.PUMA_INTL_DETAIL_REQUESTS ?? 25); // 250 styles a run
 const CAP = 1500;
 
-export const PUMA_MARKETS: Partial<Record<CountryCode, { host: string; locale: string; site: string }>> = {
-  US: { host: "us.puma.com", locale: "en-US", site: "https://us.puma.com/us/en" },
-  CA: { host: "ca.puma.com", locale: "en-CA", site: "https://ca.puma.com/ca/en" },
+export const PUMA_MARKETS: Partial<Record<CountryCode, { host: string; locale: string; site: string; getOnly?: boolean }>> = {
+  US: { host: "us.puma.com", locale: "en-US", site: "https://us.puma.com/us/en", getOnly: true },
+  CA: { host: "ca.puma.com", locale: "en-CA", site: "https://ca.puma.com/ca/en", getOnly: true },
   GB: { host: "uk.puma.com", locale: "en-GB", site: "https://uk.puma.com/uk/en" },
   CH: { host: "eu.puma.com", locale: "en-CH", site: "https://eu.puma.com/ch/en" },
   // EU, 2026-10-21: the same eu.puma.com graph, one `locale` per shop; the
@@ -78,6 +78,13 @@ export const LISTING_QUERY = `query CategoryPLP($url: String!, $offset: Int!, $l
     }
   }
 }`;
+
+/** A GraphQL operation as a GET url (the query string form every GraphQL-over-HTTP server takes). Pure. */
+export function graphqlGetUrl(endpoint: string, body: { operationName: string; query: string; variables?: object }): string {
+  const q = new URLSearchParams({ operationName: body.operationName, query: body.query.replace(/\s+/g, " ") });
+  if (body.variables) q.set("variables", JSON.stringify(body.variables));
+  return `${endpoint}?${q}`;
+}
 
 export function sizesQuery(styles: string[]): string {
   const parts = styles.map(
@@ -202,13 +209,16 @@ export async function listPumaIntl(country: CountryCode): Promise<ProductRecord[
     "puma-request-source": "web",
     "x-graphql-client-name": "nitro-fe",
   };
-  const post = (body: object, token?: string) =>
-    getJson<any>(endpoint, {
-      method: "POST",
-      body: JSON.stringify(body),
-      headers: token ? { ...base, authorization: `Bearer ${token}` } : base,
-      country,
-    });
+  // us.puma.com / ca.puma.com (Fastly) stopped answering POSTs to /api/graphql
+  // around 2026-12-01: 503 on runners, a hang with no bytes from the Mac, while
+  // the same operation sent as a GET (`?operationName=…&query=…&variables=…`,
+  // which the GraphQL server accepts, mutations included) answers at once.
+  const post = (body: { operationName: string; query: string; variables?: object }, token?: string) => {
+    const headers = token ? { ...base, authorization: `Bearer ${token}` } : base;
+    if (!m.getOnly) return getJson<any>(endpoint, { method: "POST", body: JSON.stringify(body), headers, country });
+    const { "Content-Type": _ct, ...getHeaders } = headers;
+    return getJson<any>(graphqlGetUrl(endpoint, body), { headers: getHeaders, country });
+  };
 
   const logon = await post({ operationName: "GuestLogon", query: "mutation GuestLogon { guestLogon { accessToken } }" });
   const token: string | undefined = logon?.data?.guestLogon?.accessToken;
