@@ -162,31 +162,51 @@ export async function listJdSportsGb(country: CountryCode): Promise<ProductRecor
   }).catch(() => null);
   if (!probe) cfg = await keyFromHomePages(site, country);
   if (!cfg) throw new Error(`jdsports/${country}: pinned Algolia key refused and no algoliaConfig on any JD home page`);
-  const byId = new Map<string, ProductRecord>();
-  for (let page = 0; page < 3 && byId.size < CAP; page++) {
-    await sleep(PAUSE_MS);
-    const params = new URLSearchParams({
-      query: "", hitsPerPage: String(HITS), page: String(page), filters: filter,
-      attributesToHighlight: "[]", attributesToSnippet: "[]",
-    });
-    const data = await getJson<any>(`https://${cfg.appId}-dsn.algolia.net/1/indexes/${index}/query`, {
-      method: "POST",
-      country,
-      headers: {
-        "X-Algolia-Application-Id": cfg.appId,
-        "X-Algolia-API-Key": cfg.key,
-        "Content-Type": "application/json",
-        Referer: `${site}/`,
-      },
-      body: JSON.stringify({ params: params.toString() }),
-    });
-    const hits: any[] = data?.hits ?? [];
-    for (const h of hits) {
-      const r = mapJdGb(h, country, site);
-      if (r && r.listPrice != null && !byId.has(r.externalId)) byId.set(r.externalId, r);
+  const auth = cfg;
+  const walk = async (filters: string, keep: (r: ProductRecord) => boolean, into: Map<string, ProductRecord>) => {
+    for (let page = 0; page < 3 && into.size < CAP; page++) {
+      await sleep(PAUSE_MS);
+      const params = new URLSearchParams({
+        query: "", hitsPerPage: String(HITS), page: String(page), filters,
+        attributesToHighlight: "[]", attributesToSnippet: "[]",
+      });
+      const data = await getJson<any>(`https://${auth.appId}-dsn.algolia.net/1/indexes/${index}/query`, {
+        method: "POST",
+        country,
+        headers: {
+          "X-Algolia-Application-Id": auth.appId,
+          "X-Algolia-API-Key": auth.key,
+          "Content-Type": "application/json",
+          Referer: `${site}/`,
+        },
+        body: JSON.stringify({ params: params.toString() }),
+      });
+      const hits: any[] = data?.hits ?? [];
+      for (const h of hits) {
+        const r = mapJdGb(h, country, site);
+        if (r && keep(r) && !into.has(r.externalId)) into.set(r.externalId, r);
+      }
+      if (page + 1 >= Number(data?.nbPages ?? 0) || hits.length < HITS) break;
     }
-    if (page + 1 >= Number(data?.nbPages ?? 0) || hits.length < HITS) break;
-  }
+  };
+  const byId = new Map<string, ProductRecord>();
+  await walk(filter, (r) => r.listPrice != null, byId);
   const all = [...byId.values()];
-  return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  const deals = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  if (deals.length >= THIN_SALE) return deals;
+  // Between sales (JD BE after Black Friday, 2026-12-03: 27 products in the
+  // whole index carry a wasPrice, 2 of them women's, vs 381 the week before):
+  // keep the women's in-stock full-price rows too, so the next markdown is a
+  // real drop instead of the zero-rows alarm firing every run.
+  const full = new Map<string, ProductRecord>();
+  await walk(fullPriceFilter(filter), (r) => r.listPrice == null && r.inStock && !byId.has(r.externalId), full);
+  return [...deals, ...full.values()].slice(0, CAP);
+}
+
+/** Below this many reduced rows the sale is over: top up with full-price stock. */
+export const THIN_SALE = 50;
+
+/** The same market/gender filter without the sale flag. */
+export function fullPriceFilter(filter: string): string {
+  return filter.replace(/^onSale:true AND /, "") + " AND inStock:true";
 }

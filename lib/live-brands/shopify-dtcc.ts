@@ -22,7 +22,9 @@ export const SHOPIFY_DTCC: ShopifySite[] = [
   { brand: "verabradley", sites: { US: "https://verabradley.com" }, defaultGender: "kadin" },
   { brand: "dooney", sites: { US: "https://www.dooney.com" }, defaultGender: "kadin" },
   { brand: "setactive", sites: { US: "https://setactive.co" }, defaultGender: "kadin" },
-  { brand: "allbirds", sites: { US: "https://www.allbirds.com" } },
+  // Black Friday ended 2026-12-02: 0 of 3,644 variants carry a compare-at, so
+  // between sales keep in-stock full-price rows (as TALA/Scalpers do).
+  { brand: "allbirds", sites: { US: "https://www.allbirds.com" }, fullPriceTopUp: true },
   // Extensions of brands that exist elsewhere — own registry entry (see header).
   { brand: "reebok", sites: { US: "https://www.reebok.com", CA: "https://www.reebok.ca" } },
   { brand: "jdsports", sites: { CA: "https://www.jdsports.ca" } },
