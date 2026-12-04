@@ -56,6 +56,11 @@ export interface ScayleShop {
   rpc?: "post" | "get";
   /** Appended to product URLs (comma's canonical ends in a slash). */
   urlSuffix?: string;
+  /**
+   * Whole-catalogue trees walked when the sale is (nearly) over, so the brand
+   * page stays filled and the next markdown lands as a price drop.
+   */
+  catalogue?: { id: number; gender: "kadin" | "erkek"; pages: number }[];
 }
 
 export const SCAYLE_SHOPS: Record<ScayleSlug, Partial<Record<CountryCode, ScayleShop>>> = {
@@ -99,6 +104,14 @@ export const SCAYLE_SHOPS: Record<ScayleSlug, Partial<Record<CountryCode, Scayle
       // 2026-11-12: the storefront moved to the newer build — POST now answers
       // 404 on runners (302 elsewhere); GET ?payload= returns the products.
       rpc: "get",
+      // 2026-12-04: Black Friday ended and the sale trees shrank to 1 product
+      // each (DE, AT, CH, NL, BE: 2-3 rows a run, quality 5/5 prices differ).
+      // Damen/Bekleidung (7, ~2.5k) and Herren/Bekleidung (1806, ~2k) are
+      // the full-price fallback; 8 + 7 pages fill the 1,500 cap.
+      catalogue: [
+        { id: 7, gender: "kadin", pages: 8 },
+        { id: 1806, gender: "erkek", pages: 7 },
+      ],
     },
   },
   comma: {},
@@ -212,8 +225,18 @@ export function sizesOf(p: any): SizeVariant[] {
   return out;
 }
 
-/** Map one product. Pure. Null unless SCAYLE itself has it reduced. */
-export function mapScayle(shop: ScayleShop, country: CountryCode, p: any, gender: ProductRecord["gender"]): ProductRecord | null {
+/**
+ * Map one product. Pure. Null unless SCAYLE itself has it reduced — or, with
+ * `fullPrice`, a row at its regular price (listPrice null) for the between-
+ * sales top-up.
+ */
+export function mapScayle(
+  shop: ScayleShop,
+  country: CountryCode,
+  p: any,
+  gender: ProductRecord["gender"],
+  opts: { fullPrice?: boolean } = {},
+): ProductRecord | null {
   if (!p?.id || p.isActive === false) return null;
   const key = shop.urlKey === "id" ? String(p.id) : String(p.referenceKey ?? "");
   if (!key) return null;
@@ -221,13 +244,15 @@ export function mapScayle(shop: ScayleShop, country: CountryCode, p: any, gender
   const price = Number(min?.withTax);
   if (!Number.isFinite(price) || price <= 0) return null;
   const before = Number(min?.beforeSaleWithTax);
-  if (!Number.isFinite(before) || before <= price) return null;
   // EU Omnibus: when SCAYLE knows the lowest price of the last 30 days, that is
   // the honest reference — and a row already this cheap within 30 days is not
   // a fresh markdown. Most rows carry none (s.Oliver 2026-10-21: 90 of 100).
   const low = Number(p.lowestPriorPrice?.withTax);
-  if (Number.isFinite(low) && low > 0 && low <= price) return null;
-  const was = Number.isFinite(low) && low > price && low < before ? low : before;
+  let was: number | null = null;
+  if (Number.isFinite(before) && before > price && !(Number.isFinite(low) && low > 0 && low <= price)) {
+    was = Number.isFinite(low) && low > price && low < before ? low : before;
+  }
+  if (was == null && !opts.fullPrice) return null;
   const name = label(p.attributes, ["name"]);
   if (!name) return null;
 
@@ -271,13 +296,42 @@ export function mapScayle(shop: ScayleShop, country: CountryCode, p: any, gender
   };
 }
 
+/** Below this many deals the sale is over and the catalogue top-up runs. */
+export const THIN_SALE = 50;
+
 export async function listScayle(slug: ScayleSlug, country: CountryCode): Promise<ProductRecord[]> {
   const shop = SCAYLE_SHOPS[slug]?.[country];
   if (!shop) return [];
-  const url = `${shop.origin}/api/rpc/getProductsByCategory`;
   const byId = new Map<string, ProductRecord>();
+  const calls = await walkTrees(shop, country, shop.sale, byId, false);
+  const deals = [...byId.values()];
+  let extra = 0;
+  if (deals.length < THIN_SALE && shop.catalogue?.length) {
+    // Deals first; the full-price rows only fill in behind them.
+    extra = await walkTrees(shop, country, shop.catalogue, byId, true, true);
+  }
+  const all = [...byId.values()];
+  const out = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  console.log(
+    `${slug}/${country}: ${calls + extra} pages, ${deals.length} reduced` +
+      (extra ? `, ${all.length - deals.length} full-price top-up` : "") +
+      `, kept ${out.length}`,
+  );
+  return out;
+}
+
+async function walkTrees(
+  shop: ScayleShop,
+  country: CountryCode,
+  trees: { id: number; gender: "kadin" | "erkek"; pages: number }[],
+  byId: Map<string, ProductRecord>,
+  fullPrice: boolean,
+  /** A top-up never throws: the deals already held must survive it. */
+  soft = false,
+): Promise<number> {
+  const url = `${shop.origin}/api/rpc/getProductsByCategory`;
   let calls = 0;
-  for (const cat of shop.sale) {
+  for (const cat of trees) {
     for (let page = 1; page <= cat.pages; page++) {
       if (calls++) await sleep(PAUSE_MS);
       let data: any;
@@ -302,20 +356,17 @@ export async function listScayle(slug: ScayleSlug, country: CountryCode): Promis
       } catch (err) {
         // The first page of the first tree failing means the route is down: throw
         // (the stored rows stay). A later page failing just ends that tree.
-        if (byId.size === 0 && page === 1) throw err;
+        if (!soft && byId.size === 0 && page === 1) throw err;
         break;
       }
       const rows: any[] = Array.isArray(data?.products) ? data.products : [];
       for (const p of rows) {
-        const r = mapScayle(shop, country, p, cat.gender);
+        const r = mapScayle(shop, country, p, cat.gender, { fullPrice });
         if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
       }
       const last = Number(data?.pagination?.last ?? 0);
       if (!rows.length || page >= last) break;
     }
   }
-  const all = [...byId.values()];
-  const out = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
-  console.log(`${slug}/${country}: ${calls} pages, ${all.length} reduced, kept ${out.length}`);
-  return out;
+  return calls;
 }

@@ -1,6 +1,13 @@
 /**
  * Altınbaş (www.altinbas.com, Turkish gold/diamond jeweller; a custom PHP
- * storefront) through its PrimeWidgets search API (2026-10-18).
+ * storefront).
+ *
+ * 2026-12-04: `listProducts` reads the server-rendered sale listing — see
+ * `parseAltinbasTiles` below. PrimeWidgets went dark on 2026-11-29; the notes
+ * and helpers for it (mapAltinbas, altinbasBody) are kept for the day it
+ * returns, and describe the route as it was:
+ *
+ * Through its PrimeWidgets search API (2026-10-18).
  *
  * The site itself answers GitHub's runners, but its listing is ~0.9 MB of HTML
  * per 32 tiles. Its on-site search is PrimeWidgets (client id `altinbas`, from
@@ -43,7 +50,7 @@
  * exist on the product page without per-size stock, so `variants` is null.
  */
 import { cleanGallery, type ProductRecord } from "../types";
-import { getJson } from "../http";
+import { getJson, getText } from "../http";
 import { toMinor } from "../normalize";
 import type { CountryCode } from "../../../../lib/countries";
 
@@ -143,38 +150,137 @@ async function search(page: number, sort: Record<string, string>): Promise<{ row
   return { rows: res.data ?? [], totalPages: Number(res.totalPages ?? 0) };
 }
 
+/**
+ * SINCE 2026-11-29: the PrimeWidgets index is empty (every query answers
+ * success with 0 items, init.js is a blank file) and the site's own AJAX grid
+ * (`/ajax_urun_listesi_p.php`) answers 410, so 25 runs collected nothing.
+ * The sale listing page itself still renders server-side, 32 tiles a page
+ * (`/indirimli-urunler?page=N`, ~35 pages, ~1,100 items, ~0.9 MB each).
+ *
+ * Each tile carries the code in its `data-googletag` (the same code
+ * PrimeWidgets used as the group id, so stored rows keep their id), and the
+ * shopper's prices in `extra-boxes`: `old-price` struck, `new-price` paid —
+ * for "Sepette İndirim" tiles that is the automatic basket price (13.400 →
+ * 11.390), for red/blue "İndirim" tiles the sale price (46.069 → 23.035). The
+ * googletag `price`/`sale_price` pair misses the basket price, so it is not
+ * used. Only the sale is walked now: the full catalogue was a search walk, and
+ * no feed for it is usable (criteo.xml truncates prices: "38" for 76.997).
+ */
+export const SALE_PATH = "/indirimli-urunler";
+const HTML_MAX_PAGES = Number(process.env.ALTINBAS_HTML_MAX_PAGES ?? 60);
+/** Stop walking (and keep what is held) well inside the 300 s brand timeout. */
+const HTML_BUDGET_MS = Number(process.env.ALTINBAS_HTML_BUDGET_MS ?? 220_000);
+
+/** "13.400" / "1.234,50" → 13400 / 1234.5 (lira). */
+export function trPrice(s: string | undefined | null): number {
+  const t = String(s ?? "").trim();
+  if (!/^\d{1,3}(\.\d{3})*(,\d+)?$|^\d+(,\d+)?$/.test(t)) return NaN;
+  return Number(t.replace(/\./g, "").replace(",", "."));
+}
+
+/** The product type from the tile name ("0.10 Karat Pırlanta Tektaş Kolye" → "Kolye"); the last match wins. */
+const TYPES = ["Kolye Ucu", "Kolye", "Küpe", "Yüzük", "Bileklik", "Bilezik", "Alyans", "Set", "Halhal", "Broş", "Piercing", "Saat", "Charm"];
+export function altinbasType(name: string): string | null {
+  const n = name.toLocaleLowerCase("tr");
+  let best: { at: number; t: string } | null = null;
+  for (const t of TYPES) {
+    const at = n.lastIndexOf(t.toLocaleLowerCase("tr"));
+    if (at >= 0 && (!best || at > best.at || (at === best.at && t.length > best.t.length))) best = { at, t };
+  }
+  return best?.t ?? null;
+}
+
+/**
+ * Every photo of a tile, normalised to one size: two CDNs serve them
+ * (`img-altinbas[store].mncdn.com/mnresize/W/H/…` and
+ * `img.altinbasstore.com/resim/urun/…?w=W`), each in 350/400/600 sizes.
+ */
+export function altinbasImages(tile: string): string[] {
+  const out = new Set<string>();
+  for (const m of tile.matchAll(/https:\/\/img[.-]altinbas[a-z.]*\.com\/[^"\s,]+?\.(?:jpe?g|png|webp)(?:\?[^"\s,]*)?/gi)) {
+    let u = m[0];
+    if (u.includes(".mncdn.com/mnresize/")) u = u.replace(/\/mnresize\/\d+\/\d+\//, "/mnresize/600/600/");
+    else if (u.startsWith("https://img.altinbasstore.com/")) u = u.replace(/\?.*$/, "?w=800");
+    out.add(u);
+  }
+  return [...out];
+}
+
+/** Parse the tiles of one listing page. Pure. */
+export function parseAltinbasTiles(html: string): ProductRecord[] {
+  const out: ProductRecord[] = [];
+  const chunks = html.split(/<div class="product-box\s+product-/).slice(1);
+  for (const raw of chunks) {
+    const t = raw.split("<!-- end product-box -->")[0];
+    const g = /data-googletag="\{name:'((?:[^'\\]|\\.)*)',id:'([^']+)',url:'([^']+)'/.exec(t);
+    if (!g) continue;
+    const [, gName, code, href] = g;
+    const oldP = trPrice(/extra-boxes-price-old-price">\s*([\d.,]+)/.exec(t)?.[1]);
+    const newP = trPrice(/extra-boxes-price-new-price">\s*([\d.,]+)/.exec(t)?.[1]);
+    const shown = trPrice(/class="sale-price\b[^"]*"[^>]*>\s*([\d.,]+)/.exec(t)?.[1]);
+    const price = Number.isFinite(newP) && newP > 0 ? newP : shown;
+    if (!Number.isFinite(price) || price <= 0 || !href.startsWith("/urun/")) continue;
+    const imgs = altinbasImages(t);
+    const name = (/class="product-name">\s*<a[^>]*>\s*([^<]+?)\s*<\/a>/.exec(t)?.[1] ?? gName).trim();
+    out.push({
+      brand,
+      country: "TR",
+      externalId: code,
+      name,
+      url: `${SITE}${href}`,
+      imageUrl: imgs[0] ?? null,
+      images: cleanGallery(imgs, imgs[0] ?? null),
+      price: toMinor(price),
+      // A strike price under a tenth of the price is a data error, not a deal.
+      listPrice: Number.isFinite(oldP) && oldP > price && price >= oldP * 0.1 ? toMinor(oldP) : null,
+      currency: "TRY",
+      inStock: true,
+      category: altinbasType(name),
+      gender: altinbasGender(null, [name]),
+      variants: null,
+      colorName: null,
+    });
+  }
+  return out;
+}
+
+async function fetchPage(page: number): Promise<string> {
+  const url = `${SITE}${SALE_PATH}${page > 1 ? `?page=${page}` : ""}`;
+  let err: unknown;
+  for (let a = 0; a < 3; a++) {
+    if (a) await sleep(2000 * a);
+    try {
+      return await getText(url, { country: "TR", timeoutMs: 45_000 });
+    } catch (e) {
+      err = e;
+    }
+  }
+  throw err;
+}
+
 export async function listProducts(country: CountryCode = "TR"): Promise<ProductRecord[]> {
   if (country !== "TR") return [];
+  const started = Date.now();
   const byId = new Map<string, ProductRecord>();
-  // 1. The reduced head, discount-sorted, exactly as before 2026-10-19: within
-  //    a group it surfaces the most-reduced variant, so a deal keeps its url,
-  //    price and strike price. Ends at the first page without a reduction.
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    if (page > 1) await sleep(PAUSE_MS);
-    const { rows, totalPages } = await search(page, DEAL_SORT);
-    let reduced = 0;
-    for (const p of rows) {
-      const r = mapAltinbas(p);
-      if (!r || r.listPrice == null) continue;
-      reduced++;
-      if (!byId.has(r.externalId)) byId.set(r.externalId, r);
+  for (let page = 1; page <= HTML_MAX_PAGES; page++) {
+    if (page > 1) {
+      if (Date.now() - started > HTML_BUDGET_MS) break;
+      await sleep(PAUSE_MS);
     }
-    if (reduced === 0 || rows.length < PAGE_SIZE || page >= totalPages) break;
-  }
-  // 2. Everything, price-sorted (the only stable order); groups the head
-  //    already holds keep their deal row.
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    await sleep(PAUSE_MS);
-    const { rows, totalPages } = await search(page, SORT);
-    for (const p of rows) {
-      const r = mapAltinbas(p);
-      if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
+    let html: string;
+    try {
+      html = await fetchPage(page);
+    } catch (e) {
+      if (page === 1) throw e;
+      break; // keep what is held; the sweep's half-guard covers a short walk
     }
-    if (rows.length < PAGE_SIZE || page >= totalPages) break;
-    if (page === MAX_PAGES) throw new Error(`altinbas: more than ${MAX_PAGES} pages — raise ALTINBAS_MAX_PAGES`);
+    const rows = parseAltinbasTiles(html);
+    if (page === 1 && !rows.length) throw new Error(`altinbas: ${SALE_PATH} had no product tiles (${html.length} bytes)`);
+    let fresh = 0;
+    for (const r of rows) if (!byId.has(r.externalId)) (byId.set(r.externalId, r), fresh++);
+    if (!rows.length || fresh === 0) break; // past the last page the shop repeats or empties
   }
   const all = [...byId.values()];
-  // A cap that cut rows would let the delist sweep mark them sold out: refuse instead.
-  if (all.length > CAP) throw new Error(`altinbas: ${all.length} products, over the cap of ${CAP}`);
+  console.log(`altinbas/TR: ${all.length} sale tiles, ${all.filter((r) => r.listPrice != null).length} reduced`);
   return [...all.filter((r) => r.listPrice != null), ...all.filter((r) => r.listPrice == null)];
 }
