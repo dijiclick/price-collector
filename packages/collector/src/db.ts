@@ -607,21 +607,25 @@ export async function listRepriceCandidates(
   // Premium instant alerts (priority.ts): only products a Premium device
   // tracks. push_devices.premium_until is written by the sync from a verified
   // purchase link, so a free device can never opt itself in.
+  // Start from the tracked ids (a few hundred) and look each one up by primary
+  // key. The old shape (products filtered by brand, then EXISTS per row) made
+  // Postgres walk every product of the sweep's brands, millions of rows: one
+  // run went on for over 2 hours on 2026-12-05 on the shared box.
   const tracked = opts.premiumOnly
-    ? `SELECT 1 FROM push_watch w JOIN push_devices d ON d.token = w.token
-        WHERE w.product_id = p.id AND d.premium_until > now()`
-    : `SELECT 1 FROM push_watch w WHERE w.product_id = p.id
-          UNION ALL SELECT 1 FROM watchlist w2 WHERE w2.product_id = p.id
-          UNION ALL SELECT 1 FROM user_watch w3 WHERE w3.product_id = p.id`;
+    ? `SELECT w.product_id FROM push_watch w JOIN push_devices d ON d.token = w.token
+        WHERE d.premium_until > now()`
+    : `SELECT product_id FROM push_watch
+        UNION SELECT product_id FROM watchlist
+        UNION SELECT product_id FROM user_watch`;
   // Deliberately NOT filtered by country: a tracked product is tracked whatever
   // market it came from, and this pass runs once per sweep. The country comes
   // back on the row instead, so the resolver can ask the right storefront.
   return db.query<RepriceCandidate>(
-    `SELECT id, brand, country, url FROM products p
-      WHERE brand IN (${brandSlots})
-        AND last_seen < $${brands.length + 1}
-        AND EXISTS (${tracked})
-      ORDER BY last_seen ASC
+    `WITH t AS MATERIALIZED (${tracked})
+     SELECT p.id, p.brand, p.country, p.url FROM t JOIN products p ON p.id = t.product_id
+      WHERE p.brand IN (${brandSlots})
+        AND p.last_seen < $${brands.length + 1}
+      ORDER BY p.last_seen ASC
       LIMIT $${brands.length + 2}`,
     [...brands, cutoff, limit],
   );
