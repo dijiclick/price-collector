@@ -283,9 +283,17 @@ export function contentHash(r: ProductRecord): string {
  * changes, and `last_seen=now()` guaranteed every tuple was rewritten regardless.
  * So: read the current fingerprints (three narrow columns), upsert only the rows
  * that are new or genuinely different, and bump `last_seen` for the rest with a
- * single array UPDATE per chunk. Delisting still works because it keys off
- * `last_seen < runStart`, which the cheap path maintains.
+ * single array UPDATE per chunk, and only when last_seen is LAST_SEEN_REFRESH
+ * behind (or the stock flag moved, or the product is tracked). Delisting keys
+ * off the ids this run saw (markMissingOutOfStock's `seenIds`), not off the stamp.
  */
+/**
+ * How stale an unchanged product's last_seen may get before a sweep re-stamps it.
+ * Readers gate on 48 h (FRESH in lib/feed-cache.ts) and the feed/catalogue copy
+ * re-stamps at 12 h, so 6 h leaves plenty of room.
+ */
+export const LAST_SEEN_REFRESH = "6 hours";
+
 export async function upsertProducts(db: Db, records: ProductRecord[]): Promise<Map<string, number>> {
   const map = new Map<string, number>();
   if (records.length === 0) return map;
@@ -348,8 +356,18 @@ export async function upsertProducts(db: Db, records: ProductRecord[]): Promise<
   }
   for (const group of byScope.values()) {
     await inChunks(group, 5000, async (chunk) => {
+      // Only rows whose stock flag moved, whose last_seen is LAST_SEEN_REFRESH
+      // behind, or that someone tracks (the reprice pass reads their last_seen)
+      // are rewritten. Before 2026-12-05 every unchanged product got a new tuple
+      // on every sweep, ~15M row writes a day on the shared box. Delisting no
+      // longer depends on this stamp: the collector hands the ids it saw to
+      // markMissingOutOfStock.
       await db.query(
-        "UPDATE products SET last_seen=now(), in_stock=$4 WHERE brand=$1 AND country=$2 AND external_id = ANY($3)",
+        `UPDATE products SET last_seen=now(), in_stock=$4
+          WHERE brand=$1 AND country=$2 AND external_id = ANY($3)
+            AND (in_stock IS DISTINCT FROM $4 OR last_seen < now() - interval '${LAST_SEEN_REFRESH}'
+                 OR id IN (SELECT product_id FROM push_watch UNION SELECT product_id FROM watchlist
+                           UNION SELECT product_id FROM user_watch))`,
         [chunk[0].brand, countryOf(chunk[0]), chunk.map((r) => r.externalId), chunk[0].inStock],
       );
     });
@@ -556,6 +574,9 @@ export async function markMissingOutOfStock(
   country: string,
   since: string,
   protectTracked = false,
+  /** Product ids this run saw. They are never delisted, whatever their
+   *  last_seen: unchanged rows are only re-stamped every LAST_SEEN_REFRESH. */
+  seenIds: number[] = [],
 ): Promise<number> {
   const guard = protectTracked
     ? ` AND NOT EXISTS (
@@ -568,9 +589,10 @@ export async function markMissingOutOfStock(
     // content_hash=NULL: the stored fingerprint still says "in stock", so the
     // product's next sighting must take the full write, not the cheap path.
     "UPDATE products SET in_stock=FALSE, content_hash=NULL WHERE brand=$1 AND country=$2 AND in_stock=TRUE AND last_seen < $3" +
+      " AND NOT (id = ANY($4::int[]))" +
       guard +
       " RETURNING id",
-    [brand, country, since],
+    [brand, country, since, seenIds],
   );
   return rows.length;
 }

@@ -294,7 +294,7 @@ async function collectBrand(
         // Tracked products of a resolvable brand are the reprice pass's to
         // own — the sweep never sees them, so "missing" is not evidence.
         res.gone = await markMissingOutOfStock(
-          db, adapter.brand, country, runStart, canResolveLive(adapter.brand),
+          db, adapter.brand, country, runStart, canResolveLive(adapter.brand), ids,
         );
       }
 
