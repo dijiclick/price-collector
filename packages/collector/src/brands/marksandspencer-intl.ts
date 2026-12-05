@@ -49,9 +49,10 @@ export const MS_SECTIONS: { path: string; gender: ProductRecord["gender"]; max: 
  */
 export const MS_SECTIONS_IE: { path: string; gender: ProductRecord["gender"]; max: number }[] = [
   { path: "/ie/l/offers/sale/womens", gender: "kadin", max: 1000 },
-  { path: "/ie/l/offers/clearance/womens-clearance", gender: "kadin", max: 1000 },
   { path: "/ie/l/offers/sale/mens", gender: "erkek", max: 500 },
-  { path: "/ie/l/offers/clearance/mens-clearance", gender: "erkek", max: 500 },
+  // The /ie/l/offers/clearance/{womens,mens}-clearance trees were retired around 2026-12-04: both
+  // 307 to /ie/l/offers/clearance -> /ie/c/offers (a landing page with no grid). Add them back
+  // here if M&S reopens a clearance tree; a section that does not answer is skipped, not fatal.
 ];
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -139,18 +140,25 @@ export async function listMarksIntl(country: CountryCode): Promise<ProductRecord
   return [...byId.values()];
 }
 
-/** Ireland: the GB flow over the `/ie` clearance trees; a non-EUR hit throws. */
+/** Ireland: the GB flow over the `/ie` sale trees; a non-EUR hit throws. */
 async function listMarksIe(): Promise<ProductRecord[]> {
   const country: CountryCode = "IE";
   const byId = new Map<string, ProductRecord>();
   let requests = 0;
+  const refused: string[] = [];
   for (const s of MS_SECTIONS_IE) {
     let taken = 0;
     for (let n = 1; n <= MAX_PAGES && taken < s.max && byId.size < CAP; n++) {
       if (requests++ > 0) await sleep(PAUSE_MS);
       const r = await page(`${SITE}${s.path}${n > 1 ? `?page=${n}` : ""}`, country);
       if (!r) {
-        if (n === 1) throw new Error(`marksandspencer/IE: clearance listing refused (${s.path})`);
+        // A section with no grid on page 1 (retired tree, or one refused page) is skipped, like
+        // the GB flow; it used to throw and take the other sections' rows down with it
+        // (2026-12-04/05: clearance retired while sale/womens + sale/mens held 81 rows -> 0 kept).
+        if (n === 1) {
+          refused.push(s.path);
+          break;
+        }
         throw new Error(`marksandspencer/IE: page ${n} of ${s.path} failed`);
       }
       for (const p of r.products) {
@@ -163,5 +171,6 @@ async function listMarksIe(): Promise<ProductRecord[]> {
       if (r.products.length < PER_PAGE || n * PER_PAGE >= r.totalItems) break;
     }
   }
+  if (!byId.size && refused.length) throw new Error(`marksandspencer/IE: listing refused (${refused.join(", ")})`);
   return [...byId.values()];
 }
