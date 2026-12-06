@@ -362,6 +362,16 @@ async function seedFrom(
   return failed;
 }
 
+/**
+ * Below this many sale products the sale has ended and what is left are
+ * stragglers. IT on 2026-12-06: women's sale 0, men's 3 entries (1 product)
+ * while see-all listed ~6,600, so two runs kept 1 row against a 1,534
+ * baseline. Under the floor the see-all sections are walked as well, like
+ * COS/Gullfunn: a later markdown is then a real drop.
+ */
+export const MIN_SALE_PRODUCTS = 50;
+export const needsSeeAll = (saleProducts: number): boolean => saleProducts < MIN_SALE_PRODUCTS;
+
 async function seedProducts(site: MangoSite, max: number): Promise<Seed[]> {
   // The homepage plus every section page it links (/h/women, /h/damen, ...):
   // the homepage alone stopped linking /c/ categories on 2026-09-22. Only this
@@ -384,9 +394,10 @@ async function seedProducts(site: MangoSite, max: number): Promise<Seed[]> {
     // Some sale pages loaded and some did not: that is a truncated catalogue.
     throw new Error(`mango ${site.country}: ${failed}/${salePaths.length} sale PLPs failed`);
   }
-  if (byId.size === 0) {
-    // No sale running (or its ids retired): track the full catalogue instead.
-    // Strict — if these fail too, the run is broken, not merely sale-less.
+  if (needsSeeAll(byId.size)) {
+    // No sale running (or its ids retired, or only stragglers left): track the
+    // full catalogue too, sale stragglers first. Strict — if these fail as
+    // well, the run is broken, not merely sale-less.
     await seedFrom(seeAllPaths(site).slice(0, MAX_SEED_CATEGORIES), site, byId, max, true);
   }
   if (byId.size === 0) throw new Error(`mango ${site.country}: PLPs yielded zero product ids`);
