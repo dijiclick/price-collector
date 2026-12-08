@@ -181,10 +181,10 @@ export const SFRA_GULF: Record<SfraGulfBrand, Site> = {
   // Banana Republic UAE: the same Al Tayer storefront template as GAP (no SA shop; the KW site has no sale grid).
   bananarepublic: {
     markets: { AE: { origin: "https://www.bananarepublic.ae", site: "Sites-BananaRepublic_AE-Site", locale: "en_AE" } },
-    sections: [
-      { query: "cgid=sale-women", gender: "kadin", max: 700 },
-      { query: "cgid=sale-men", gender: "erkek", max: 400 },
-    ],
+    // 2026-12-08: same change as gap.ae on 11-20 — sale-women / sale-men now
+    // answer an empty grid (2,271 bytes, 7 runs at 0); the menu's one /en/sale
+    // is cgid=sale (women + men), and the tile's item_category gives gender.
+    sections: [{ query: "cgid=sale", gender: null, max: 1100 }],
     parse: parseGap,
   },
   // The Deal (thedealoutlet.com): Chalhoub Group's own designer outlet — Tory

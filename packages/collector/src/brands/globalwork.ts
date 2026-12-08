@@ -139,8 +139,12 @@ export function mapItem(row: ListingRow, skus: any, slug = brand): ProductRecord
   if (!b) return null;
   const list: any[] = Array.isArray(skus?.skus) ? skus.skus : [];
   if (!row?.code || !row?.name || list.length === 0) return null;
-  // Secret (member) sale prices are not public markdowns.
-  const pub = list.filter((s) => s?.secretSalePrice == null);
+  // `secretSalePrice` is a member-only extra ("あなただけ価格") and is never
+  // used. Since 2026-12 the .st API attaches one to EVERY sale SKU, on top of
+  // the public markdown in `price` (the listing shows the same `price`), so
+  // dropping those SKUs emptied all 13 brands. The public `price` vs the
+  // shop's `originalPrice` is the deal we ship.
+  const pub = list;
   const colour = row.colorCode ?? pub.find((s) => s?.isDefault)?.colorCode ?? pub[0]?.colorCode;
   const own = pub.filter((s) => s?.colorCode === colour);
   const rows = own.length ? own : pub;

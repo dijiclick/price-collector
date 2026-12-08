@@ -155,21 +155,40 @@ export function treeSizeOf(html: string): number | null {
   return sum([...seg.matchAll(/"value":"[^"]*","label":"[^"]*","count":(\d+)/g)].map((m) => Number(m[1])));
 }
 
+/**
+ * An EMPTY markdown collection is a sale that ended, not a broken page
+ * (2026-12-08: /c/we-made-too-much renders "sonuç bulunamadı", has no
+ * saleGroup facet, and the route answers `{"products":[]}`). Only the
+ * collection may be empty; a department tree without its facet still throws.
+ * Pure.
+ */
+export function collectionEnded(category: string, html: string, firstPage: unknown): boolean {
+  const rows = (firstPage as any)?.products;
+  return category === COLLECTION && treeSizeOf(html) == null && Array.isArray(rows) && rows.length === 0;
+}
+
 async function walkTree(category: string, byId: Map<string, ProductRecord>): Promise<void> {
   const html = await getText(`${SITE}/tr-tr/c/${category}`, { country: "TR", retries: 2 });
   const expected = treeSizeOf(html);
-  if (!expected) throw new Error(`lululemon/TR: no saleGroup facet on /c/${category}`);
+  const page = (n: number) => getJson<any>(API, {
+    method: "POST",
+    body: requestBody(n, category),
+    headers: { "Content-Type": "application/json", Origin: SITE, Referer: `${SITE}/tr-tr/c/${category}` },
+    country: "TR",
+    retries: 2,
+  });
+  if (!expected) {
+    if (category === COLLECTION && collectionEnded(category, html, await page(1))) {
+      console.log("lululemon/TR: We Made Too Much is empty (sale ended), departments only");
+      return;
+    }
+    throw new Error(`lululemon/TR: no saleGroup facet on /c/${category}`);
+  }
   const seen = new Set<string>();
   for (let n = 1; ; n++) {
     if (n > MAX_PAGES) throw new Error(`lululemon/TR: ${category} over ${MAX_PAGES} pages`);
     await new Promise((r) => setTimeout(r, PAUSE_MS));
-    const d = await getJson<any>(API, {
-      method: "POST",
-      body: requestBody(n, category),
-      headers: { "Content-Type": "application/json", Origin: SITE, Referer: `${SITE}/tr-tr/c/${category}` },
-      country: "TR",
-      retries: 2,
-    });
+    const d = await page(n);
     const rows: any[] = Array.isArray(d?.products) ? d.products : [];
     if (n === 1 && !rows.length) throw new Error(`lululemon/TR: empty first page of ${category} ${JSON.stringify(d).slice(0, 200)}`);
     for (const p of rows) {
