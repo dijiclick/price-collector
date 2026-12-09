@@ -12,6 +12,11 @@
  *
  * The endpoint is slow (~11-17 s per 100-product page), which is why pages are
  * 100 and the field list is kept to what the mapping reads.
+ *
+ * 2026-12-09: Fastly now answers a browser User-Agent with an empty 406 on
+ * every /graphql call (13 failed runs), while an app User-Agent (`okhttp`) is
+ * served the same JSON — the playbook's mobile-app route. Sent once, same casing
+ * as http.ts so it replaces the default rather than being merged into it.
  */
 import { cleanGallery, type ProductRecord, type SizeVariant } from "../types";
 import { getJson } from "../http";
@@ -25,6 +30,7 @@ const PAUSE_MS = Number(process.env.SPORTSGIRL_PAUSE_MS ?? 500);
 const CAP = 1500;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const SPORTSGIRL_HEADERS = { "User-Agent": "okhttp/4.12.0", Accept: "application/json" };
 
 const CATEGORY_QUERY = `{ categoryList(filters: { url_key: { eq: "sale" } }) { uid url_path product_count } }`;
 
@@ -113,7 +119,7 @@ export function mapSportsgirl(it: any, country: CountryCode = "AU"): ProductReco
 
 export async function listSportsgirl(country: CountryCode): Promise<ProductRecord[]> {
   if (country !== "AU") return [];
-  const cat = await getJson<any>(gql(CATEGORY_QUERY), { country });
+  const cat = await getJson<any>(gql(CATEGORY_QUERY), { country, headers: SPORTSGIRL_HEADERS });
   const uid: string | undefined = (cat?.data?.categoryList ?? []).find((c: any) => c?.url_path === "sale")?.uid;
   if (!uid) throw new Error("sportsgirl/AU: sale category not found");
 
@@ -121,7 +127,7 @@ export async function listSportsgirl(country: CountryCode): Promise<ProductRecor
   let pages = 1;
   for (let p = 1; p <= Math.min(pages, MAX_PAGES); p++) {
     await sleep(PAUSE_MS);
-    const d = await getJson<any>(gql(PRODUCTS_QUERY, { uid, p }), { country, retries: 1 });
+    const d = await getJson<any>(gql(PRODUCTS_QUERY, { uid, p }), { country, retries: 1, headers: SPORTSGIRL_HEADERS });
     const conn = d?.data?.products;
     if (!conn) {
       if (p === 1) throw new Error(`sportsgirl/AU: ${String(d?.errors?.[0]?.message ?? "no products")}`);

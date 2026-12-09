@@ -14,7 +14,11 @@ export const SHOPIFY_W1: ShopifySite[] = [
   { brand: "tigerlily", sites: { AU: "https://www.tigerlily.com.au" }, defaultGender: "kadin" },
   { brand: "lovisa", sites: { AU: "https://www.lovisa.com.au" }, defaultGender: "kadin" },
   { brand: "spell", sites: { AU: "https://au.spell.co" }, defaultGender: "kadin" },
-  { brand: "billini", sites: { AU: "https://www.billini.com" }, defaultGender: "kadin" },
+  // 2026-12-09: /products.json also lists products hidden from the online
+  // store (13 of 188 sale rows, e.g. rachel-cream-snake, answer 404 — page and
+  // .js both), and no tag marks them. /collections/all/products.json is the
+  // storefront's own list and leaves exactly those out (1,190 vs 1,204).
+  { brand: "billini", sites: { AU: "https://www.billini.com" }, collections: { AU: "all" }, defaultGender: "kadin" },
   { brand: "seed", sites: { AU: "https://www.seedheritage.com" } },
   { brand: "wittner", sites: { AU: "https://www.wittner.com.au" }, defaultGender: "kadin" },
 ];
