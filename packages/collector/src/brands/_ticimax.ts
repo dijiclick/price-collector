@@ -100,6 +100,8 @@ const PAUSE_MS = Number(process.env.TICIMAX_PAUSE_MS ?? 400);
 /** Full-catalogue shops: page size, card cap (Desa 4,769 on 2026-10-19) and extra size calls for full-price cards. */
 const FULL_PAGE_SIZE = 250;
 const FULL_MAX_PRODUCTS = Number(process.env.TICIMAX_FULL_MAX_PRODUCTS ?? 12000);
+/** Re-asks of a page that came back empty when it should not (BBW answers empty at random). */
+const EMPTY_RETRIES = Number(process.env.TICIMAX_EMPTY_RETRIES ?? 7);
 const FULL_DETAIL_LIMIT = Number(process.env.TICIMAX_FULL_DETAIL_LIMIT ?? 15);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -214,10 +216,21 @@ async function walkAll(shop: TicimaxShop, pause: () => Promise<void>, count: () 
   let pages = 1;
   for (let n = 1; n <= pages; n++) {
     if (n > 1) await pause();
-    count();
-    const d = await getJson<any>(listUrl(shop.site, filter, n, size, shop.orderBy), { retries: 2 }).catch((e) => {
-      throw new Error(`${shop.brand}: product list page ${n} failed (${e?.message ?? e})`);
-    });
+    // Bath & Body Works (2026-12-10): about half of all answers come back
+    // `{products: [], totalProductCount: 0}` with a 200, at random and per URL
+    // (the same page with a different `_` param is fine). So an empty page
+    // that should not be empty is asked again, cache-busted, before giving up.
+    let d: any;
+    for (let attempt = 0; ; attempt++) {
+      if (attempt > 0) await pause();
+      count();
+      const url = listUrl(shop.site, filter, n, size, shop.orderBy) + (attempt ? `&_=${Date.now()}${attempt}` : "");
+      d = await getJson<any>(url, { retries: 2 }).catch((e) => {
+        throw new Error(`${shop.brand}: product list page ${n} failed (${e?.message ?? e})`);
+      });
+      // The last page too: an empty one there would silently drop its cards from the walk.
+      if ((d?.products ?? []).length || attempt >= EMPTY_RETRIES) break;
+    }
     const got: any[] = d?.products ?? [];
     if (n === 1) {
       const total = Number(d?.totalProductCount ?? 0);

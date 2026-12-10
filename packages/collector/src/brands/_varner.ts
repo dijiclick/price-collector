@@ -34,7 +34,10 @@ export interface VarnerBrand {
 
 export const VARNER: Record<string, VarnerBrand> = {
   cubus: { slug: "cubus", cluster: "w51327962", site: "https://cubus.com", categoryAttr: "productmaincategory", genderAttr: "searchdepartment", defaultGender: null },
-  bikbok: { slug: "bikbok", cluster: "wd4ecf775", site: "https://bikbok.com", categoryAttr: "productmaincategory", defaultGender: "kadin" },
+  // 2026-12-10: Bik Bok moved to cluster w9037DAFB (the live sale page's HTML);
+  // wd4ecf775 still answers 200 but with zero products of any kind (12 runs at 0).
+  // The new cluster carries no productmaincategory attribute, so category is null.
+  bikbok: { slug: "bikbok", cluster: "w9037dafb", site: "https://bikbok.com", categoryAttr: "productmaincategory", defaultGender: "kadin" },
   // 2026-10-21: Carlings' live pages carry cluster w3615D94A (`apptusLocal.clusterId`
   // in the HTML); webe08586 still answers but with zero reduced products.
   carlings: { slug: "carlings", cluster: "w3615d94a", site: "https://carlings.com", categoryAttr: "productmaincategory", genderAttr: "searchdepartment", defaultGender: null, markets: ["NO", "SE", "FI"] },
