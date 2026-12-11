@@ -42,15 +42,15 @@ interface FrasersSite {
   quotas: [gender: string, cap: number][];
 }
 
-/** Public search-only keys from each storefront's bundle (2026-11-10). */
+/** Public search-only keys from each storefront's bundle (2026-11-10; both rotated 2026-12-11 — the old ones answer 403 "Invalid Application-ID or API key"; re-read NEXT_PUBLIC_ALGOLIA_KEY from a /_next/static chunk). */
 export const FRASERS_SITES: Record<FrasersSlug, FrasersSite> = {
   usc: {
-    site: "https://www.usc.co.uk", appId: "AF4UUIODJ5", key: "66f33a38518bd4917cc5a7773e80ad54",
+    site: "https://www.usc.co.uk", appId: "AF4UUIODJ5", key: "b8ae348823248b2144a81482639ac92e",
     index: "usc_production_search",
     quotas: [["Womens", 1400], ["Unisex Adults", 150], ["Mens", 700]],
   },
   cruise: {
-    site: "https://www.cruisefashion.com", appId: "8G8K75SM1B", key: "4491ee4fdd6b26e195879b2178ffef46",
+    site: "https://www.cruisefashion.com", appId: "8G8K75SM1B", key: "8fae7d128ed50b7df6cbc9d103d7b387",
     index: "crus_production_search",
     quotas: [["Womens", 1700], ["Unisex Adults", 150], ["Mens", 650]],
   },

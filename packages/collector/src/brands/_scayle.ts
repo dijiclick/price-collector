@@ -81,6 +81,10 @@ export const SCAYLE_SHOPS: Record<ScayleSlug, Partial<Record<CountryCode, Scayle
       colorKeys: ["colorBase"],
       // Amplience: the bare URL is a ~1 MB original; `w`/`fmt` give a ~30 KB JPEG.
       image: (u) => (u.includes("media.soliver.com") && !u.includes("?") ? `${u}?w=800&fmt=jpg` : u),
+      // 2026-12-11: s.Oliver moved to the newer storefront build, as TOM TAILOR
+      // did on 11-12 — POST now answers 405 on runners (301 to a trailing-slash
+      // URL elsewhere) in all six shops; GET ?payload= returns the products.
+      rpc: "get",
     },
   },
   tomtailor: {

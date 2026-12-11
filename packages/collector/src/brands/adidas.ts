@@ -393,11 +393,19 @@ export const listProducts = listAdidas;
 const TR_FULL = "all";
 const TR_MAX_PAGES = Number(process.env.ADIDAS_TR_MAX_PAGES ?? 400);
 
+/**
+ * 2026-12-11: `/gw/prd/search/url/all` started answering 200 with total 0 (7
+ * failed runs, "lists 0, its categories 0"); the app's search for the same term
+ * moved to `/gw/prd/search/query/all` — 7,651 products = 4,240 giyim + 2,809
+ * ayakkabı + 602 aksesuar that day, the same self-check passing.
+ */
+export const trCatalogueUrl = (start: number) => `${API}/gw/prd/search/query/${TR_FULL}?start=${start}`;
+
 export async function listAdidasTrCatalogue(): Promise<ProductRecord[]> {
   const country: CountryCode = "TR";
   const headers = appHeaders(country);
   const url = (start: number, refinement?: string) => {
-    const base = `${API}/gw/prd/search/url/${TR_FULL}?start=${start}`;
+    const base = trCatalogueUrl(start);
     return refinement ? `${base}&refinements=${encodeURIComponent(refinement)}` : base;
   };
   const byId = new Map<string, ProductRecord>();
