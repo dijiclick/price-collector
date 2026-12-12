@@ -203,7 +203,14 @@ export const MIN_SALE_ROWS = 50;
  * full-price rows, so the catalogue keeps being tracked. Capped at `max`.
  */
 export function pickAkinonRecords(sale: ProductRecord[], full: ProductRecord[], max: number): ProductRecord[] {
-  return (sale.length >= MIN_SALE_ROWS ? sale : [...sale, ...full]).slice(0, max);
+  if (sale.length >= MIN_SALE_ROWS) return sale.slice(0, max);
+  // One id can be both: M·A·C lists each serum size as its own row under one
+  // base_code and shade ("105333-0" = 50 ML reduced, 30/15 ML full price), and
+  // two rows with one id in a single upsert abort the whole write ("ON CONFLICT
+  // DO UPDATE command cannot affect row a second time", 13 runs 2026-12-11/12).
+  // The reduced row keeps the id.
+  const ids = new Set(sale.map((r) => r.externalId));
+  return [...sale, ...full.filter((r) => !ids.has(r.externalId))].slice(0, max);
 }
 
 /**

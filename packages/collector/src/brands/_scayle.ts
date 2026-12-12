@@ -307,18 +307,29 @@ export async function listScayle(slug: ScayleSlug, country: CountryCode): Promis
   const shop = SCAYLE_SHOPS[slug]?.[country];
   if (!shop) return [];
   const byId = new Map<string, ProductRecord>();
-  const calls = await walkTrees(shop, country, shop.sale, byId, false);
-  const deals = [...byId.values()];
+  // Sale-tree rows the Omnibus rule rejects (already this cheap within 30
+  // days) are kept at their real price with no list price, not dropped: after
+  // Black Friday 98% of TOM TAILOR's 2,866 sale rows sat above their BF price,
+  // the walk returned 299, and the other rows kept their BF price as a live
+  // deal in the DB (2026-12-12: 1500 -> 299 for 3 runs, quality 4/5 DE prices
+  // below the shop's). Returning them overwrites the price and clears the deal.
+  const calls = await walkTrees(shop, country, shop.sale, byId, true);
+  const deals = [...byId.values()].filter((r) => r.listPrice != null).length;
   let extra = 0;
-  if (deals.length < THIN_SALE && shop.catalogue?.length) {
+  if (deals < THIN_SALE && shop.catalogue?.length) {
     // Deals first; the full-price rows only fill in behind them.
     extra = await walkTrees(shop, country, shop.catalogue, byId, true, true);
   }
   const all = [...byId.values()];
-  const out = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  const rank = (r: ProductRecord) => (r.listPrice != null ? 0 : 2) + (r.inStock ? 0 : 1);
+  const out = all
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i)
+    .map(({ r }) => r)
+    .slice(0, CAP);
   console.log(
-    `${slug}/${country}: ${calls + extra} pages, ${deals.length} reduced` +
-      (extra ? `, ${all.length - deals.length} full-price top-up` : "") +
+    `${slug}/${country}: ${calls + extra} pages, ${deals} reduced, ${all.length - deals} at regular price` +
+      (extra ? " (catalogue top-up)" : "") +
       `, kept ${out.length}`,
   );
   return out;
