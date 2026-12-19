@@ -124,7 +124,8 @@ export async function listGuessUs(country: CountryCode): Promise<ProductRecord[]
  * the price guess.com/en-ca itself shows (PDP strikes the retail, JSON-LD offer
  * = master_price). The category ids are read from the facet at run time (only
  * the top level of each sale tree, which already holds its sub-shelves), one
- * query per category; each must stay under Algolia's 1,000-hit window or we throw.
+ * query per category, bisected on master_price when one is over Algolia's
+ * 1,000-hit window.
  */
 export const CA_MARKET: Market = { country: "CA", index: "production__products__en_CA", path: "en-ca", currency: "CAD" };
 const CA_SALE_ROOT = /^[A-Za-z]+(?:-(?:Women|Men|Kids))?-(?:Sale|Promotion|LastChance|MidSeasonSale)#/;
@@ -133,6 +134,11 @@ const CA_SALE_ROOT = /^[A-Za-z]+(?:-(?:Women|Men|Kids))?-(?:Sale|Promotion|LastC
 export function caSaleCategories(facet: Record<string, number> | undefined): string[] {
   return Object.keys(facet ?? {}).filter((k) => CA_SALE_ROOT.test(k));
 }
+
+/** One master_price slice of one CA sale category: `lo <= master_price < hi`. */
+export const caCategoryParams = (cat: string, lo: number, hi: number) =>
+  `query=&hitsPerPage=${PER_PAGE}&page=0&facetFilters=${encodeURIComponent(JSON.stringify([[`categories.id:${cat}`]]))}` +
+  `&numericFilters=${encodeURIComponent(JSON.stringify([`master_price>=${lo}`, `master_price<${hi}`]))}`;
 
 export async function listGuessCa(country: CountryCode): Promise<ProductRecord[]> {
   if (country !== "CA") return [];
@@ -148,15 +154,28 @@ export async function listGuessCa(country: CountryCode): Promise<ProductRecord[]
   if (!cats.length) throw new Error("guess/CA: no sale categories in the index");
   if (cats.length > 20) throw new Error(`guess/CA: ${cats.length} sale categories, over the request budget`);
   const byId = new Map<string, ProductRecord>();
-  for (const cat of cats) {
-    const d = await search(`query=&hitsPerPage=${PER_PAGE}&page=0&facetFilters=${encodeURIComponent(JSON.stringify([[`categories.id:${cat}`]]))}`);
-    if (Number(d?.nbHits ?? 0) > PER_PAGE) throw new Error(`guess/CA: ${cat} has ${d.nbHits} hits, over the ${PER_PAGE} window`);
+  let requests = 1;
+  // A category over the 1,000-hit window is bisected on master_price, as the
+  // US walk does (2026-12-19: Guess-Women-Sale grew to 1,108 hits and 15 runs
+  // in a row threw). A slice that cannot be split further still throws.
+  const slice = async (cat: string, lo: number, hi: number): Promise<void> => {
+    requests++;
+    if (requests > MAX_REQ) throw new Error(`guess/CA: over the ${MAX_REQ}-request budget`);
+    const d = await search(caCategoryParams(cat, lo, hi));
+    if (Number(d?.nbHits ?? 0) > PER_PAGE) {
+      if (hi - lo <= 1) throw new Error(`guess/CA: ${cat} has ${d.nbHits} hits at ${lo}-${hi}, over the ${PER_PAGE} window`);
+      const mid = Math.round((lo + hi) / 2);
+      await slice(cat, lo, mid);
+      await slice(cat, mid, hi);
+      return;
+    }
     for (const h of d?.hits ?? []) {
       if (h?.guess_gender === "Home") continue;
       const r = mapUsHit(h, CA_MARKET);
       if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
     }
-  }
+  };
+  for (const cat of cats) await slice(cat, 0, MAX_PRICE);
   const all = [...byId.values()];
   return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
 }

@@ -143,7 +143,9 @@ export function parseGrid(
     const list = moneyOf(c.match(/class="strike-through list\b[^"]*">\s*<span\s+class="value[^"]*">\s*([^<]+)</)?.[1]);
     const sale = moneyOf(c.match(/<span\s+class="sales[^"]*">\s*([^<]+)</)?.[1]);
     if (!(sale > 0 && list > sale)) continue;
-    const cur = c.match(/data-currency="([A-Z]{3})"/)?.[1] ?? c.match(/itemprop="priceCurrency" content="([A-Z]{3})"/)?.[1] ?? ga.currency;
+    // data-ga's `currency` became the group's SGD (2026-12, every non-SG
+    // market threw for 15 runs); the market's own is `local_currency`.
+    const cur = c.match(/data-currency="([A-Z]{3})"/)?.[1] ?? c.match(/itemprop="priceCurrency" content="([A-Z]{3})"/)?.[1] ?? ga.local_currency ?? ga.currency;
     if (cur && cur !== COUNTRIES[country].currency) {
       throw new Error(`${slug}/${country}: grid priced in ${cur}, not ${COUNTRIES[country].currency}`);
     }
@@ -249,6 +251,8 @@ const inStockCount = (m: Map<string, ProductRecord>): number => {
 export async function listCkGroup(slug: CkGroupSlug, country: CountryCode): Promise<ProductRecord[]> {
   if (!CKGROUP_MARKETS[country] || !CKGROUP[slug].markets.includes(country)) return [];
   const byId = new Map<string, ProductRecord>();
+  /** Every tile id the grid has shown, deal or not: what the page-overlap check compares. */
+  const seenTiles = new Set<string>();
   let requests = 0;
   for (const cat of CKGROUP[slug].cats) {
     if (inStockCount(byId) >= CAP) break;
@@ -266,7 +270,10 @@ export async function listCkGroup(slug: CkGroupSlug, country: CountryCode): Prom
       if (requests++ > 0) await sleep(PAUSE_MS);
       const { html, url } = await fetchGrid(gridUrl(slug, country, cat.cgid, page), jar);
       if (isPersonalisedArm(url)) throw new Error(`${slug}/${country}: session switched to the personalised arm on page ${page}`);
-      const tiles = (html.match(/data-pid-without-size="/g) ?? []).length;
+      const tileIds = [...html.matchAll(/data-pid-without-size="([^"]+)"/g)].map((m) => m[1]!);
+      const tiles = tileIds.length;
+      let newTiles = 0;
+      for (const t of tileIds) if (!seenTiles.has(t) && seenTiles.add(t)) newTiles++;
       let fresh = 0;
       for (const r of parseGrid(html, slug, country, cat.gender)) {
         if (!byId.has(r.externalId)) {
@@ -280,8 +287,10 @@ export async function listCkGroup(slug: CkGroupSlug, country: CountryCode): Prom
         throw new Error(`${slug}/${country}: ${cat.cgid} page 0 has ${tiles} tiles but no strikethrough price parsed — tile markup changed?`);
       }
       // Pages must not overlap; if they do, the site's page step changed.
-      if (tiles >= size && fresh < tiles * 0.8) {
-        throw new Error(`${slug}/${country}: ${cat.cgid} page ${page} repeats ${tiles - fresh}/${tiles} tiles — page step changed?`);
+      // Compared on tile ids, not deals: C&K SA's sale grid carries full-price
+      // tiles (66 of 198 on 2026-12-19), which the deal count read as repeats.
+      if (tiles >= size && newTiles < tiles * 0.8) {
+        throw new Error(`${slug}/${country}: ${cat.cgid} page ${page} repeats ${tiles - newTiles}/${tiles} tiles — page step changed?`);
       }
       // A short page is the last one.
       if (tiles < size) break;

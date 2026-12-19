@@ -108,6 +108,10 @@ export function mapKikoShade(h: any, country: CountryCode, price: number): Produ
 }
 
 async function algolia(m: { index: string }, country: CountryCode, filter: string): Promise<any[]> {
+  return (await algoliaPage(m, country, filter)).hits;
+}
+
+async function algoliaPage(m: { index: string }, country: CountryCode, filter: string): Promise<{ hits: any[]; nbHits: number }> {
   const params =
     `hitsPerPage=1000&distinct=0&${filter}` +
     `&attributesToHighlight=${encodeURIComponent("[]")}&attributesToRetrieve=${encodeURIComponent(ATTRS)}`;
@@ -119,7 +123,37 @@ async function algolia(m: { index: string }, country: CountryCode, filter: strin
     body: JSON.stringify({ params }),
   });
   if (!Array.isArray(d?.hits)) throw new Error(`kiko/${country}: bad Algolia answer`);
-  return d.hits;
+  return { hits: d.hits, nbHits: Number(d?.nbHits ?? d.hits.length) };
+}
+
+/** `prices.oldValue > 0` and `lo <= prices.value < hi`, as Algolia numericFilters. */
+export const struckFilter = (lo: number, hi: number) =>
+  `numericFilters=${encodeURIComponent(JSON.stringify(["prices.oldValue>0", `prices.value>=${lo}`, `prices.value<${hi}`]))}`;
+
+/**
+ * Every struck shade. One query answers at most 1,000 hits (`paginationLimitedTo`;
+ * page 2 is refused), and IE reached 1,027 on 2026-12-19 — so an over-window
+ * price range is halved until each slice fits (IE: 675 under €10 + 352 above).
+ */
+async function struckShades(m: { index: string }, country: CountryCode): Promise<any[]> {
+  const out: any[] = [];
+  let requests = 0;
+  const slice = async (lo: number, hi: number): Promise<void> => {
+    if (++requests > 20) throw new Error(`kiko/${country}: struck shades still over 1000 after 20 slices`);
+    const d = await algoliaPage(m, country, struckFilter(lo, hi));
+    if (d.nbHits > d.hits.length) {
+      if (hi - lo <= 1) throw new Error(`kiko/${country}: ${d.nbHits} struck shades at ${lo}-${hi}, one page holds 1000`);
+      const mid = Math.round((lo + hi) / 2);
+      await slice(lo, mid);
+      await slice(mid, hi);
+      return;
+    }
+    out.push(...d.hits);
+  };
+  // Nearly every shade is under 64; starting there saves halvings.
+  await slice(0, 64);
+  await slice(64, 100000);
+  return out;
 }
 
 /** Live selling price per product id from EVA (see the header). */
@@ -150,8 +184,7 @@ export async function evaPrices(orgUnit: string, ids: string[], country: Country
 export async function listKikoIt(country: CountryCode): Promise<ProductRecord[]> {
   const m = KIKO_MARKETS[country];
   if (!m) return [];
-  const struck = await algolia(m, country, `numericFilters=${encodeURIComponent("prices.oldValue>0")}`);
-  if (struck.length >= 1000) throw new Error(`kiko/${country}: ${struck.length} struck shades, one page holds 1000`);
+  const struck = await struckShades(m, country);
   const inStock = await algolia(m, country, `filters=${encodeURIComponent("stockStatus:true")}`);
   const hits = new Map<string, any>();
   for (const h of [...struck, ...inStock]) if (h?.objectID != null && !hits.has(String(h.objectID))) hits.set(String(h.objectID), h);

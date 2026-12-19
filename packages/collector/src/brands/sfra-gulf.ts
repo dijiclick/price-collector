@@ -271,15 +271,26 @@ export function splitTiles(html: string): string[] {
   return html.split(new RegExp(`(?=${TILE_OPEN.source})`)).filter((t) => TILE_START.test(t));
 }
 
-/** Map one tile. Pure; null unless it is a markdown in the market's currency. */
-export function mapSfraGulf(brand: SfraGulfBrand, country: CountryCode, tile: string, sectionGender: Gender): ProductRecord | null {
+/**
+ * Map one tile. Pure; null unless it is a markdown in the market's currency —
+ * or, with `fullPrice`, any priced tile (listPrice null when unreduced).
+ */
+export function mapSfraGulf(
+  brand: SfraGulfBrand,
+  country: CountryCode,
+  tile: string,
+  sectionGender: Gender,
+  fullPrice = false,
+): ProductRecord | null {
   const site = SFRA_GULF[brand];
   const m = site.markets[country];
   const t = m ? site.parse(tile) : null;
   if (!m || !t) return null;
   const currency = COUNTRIES[country].currency;
   if (t.currency !== currency) return null;
-  if (!(t.now > 0) || !(t.was > t.now)) return null;
+  if (!(t.now > 0)) return null;
+  const reduced = t.was > t.now;
+  if (!reduced && !fullPrice) return null;
   return {
     brand,
     country,
@@ -289,7 +300,7 @@ export function mapSfraGulf(brand: SfraGulfBrand, country: CountryCode, tile: st
     imageUrl: t.image,
     images: cleanGallery([t.image], t.image),
     price: toMinor(t.now),
-    listPrice: toMinor(t.was),
+    listPrice: reduced ? toMinor(t.was) : null,
     currency,
     inStock: true,
     category: t.category ?? null,
@@ -308,6 +319,8 @@ export async function listSfraGulf(brand: SfraGulfBrand, country: CountryCode): 
   const byId = new Map<string, ProductRecord>();
   let requests = 0;
   let tilesSeen = 0;
+  /** Unreduced rows, kept only if the walk finds no markdown at all (see below). */
+  const full = new Map<string, ProductRecord>();
   const size = site.pageSize ?? PAGE;
   const sections = typeof site.sections === "function" ? site.sections(country) : site.sections;
   for (const s of sections) {
@@ -322,6 +335,8 @@ export async function listSfraGulf(brand: SfraGulfBrand, country: CountryCode): 
       tilesSeen += tiles.length;
       for (const tile of tiles) {
         if (kept >= s.max) break;
+        const f = byId.size === 0 && full.size < s.max ? mapSfraGulf(brand, country, tile, s.gender, true) : null;
+        if (f && f.listPrice == null && !full.has(f.externalId)) full.set(f.externalId, f);
         const r = mapSfraGulf(brand, country, tile, s.gender);
         if (!r || byId.has(r.externalId)) continue;
         byId.set(r.externalId, r);
@@ -331,5 +346,10 @@ export async function listSfraGulf(brand: SfraGulfBrand, country: CountryCode): 
     }
   }
   if (!tilesSeen) throw new Error(`${brand}/${country}: the sale grid returned no tiles`);
+  // The sale is over but the grid still lists its items at full price (GAP SA
+  // 2026-12-19: 800 tiles, every one `discount: 0`, 15 failed runs): track them
+  // at their real price with no list price, as COS/Gullfunn do between sales,
+  // so a later markdown is a real drop.
+  if (byId.size === 0) return [...full.values()];
   return [...byId.values()];
 }

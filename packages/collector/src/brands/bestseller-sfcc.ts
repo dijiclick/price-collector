@@ -6,7 +6,7 @@
  * server-rendered tiles to a plain request (no key, cookie or proxy):
  *
  *   GET /on/demandware.store/Sites-{vl|pc}-Site/{sv_SE|fi_FI|da_DK}/Search-UpdateGrid
- *       ?cgid={vl-sale|pc-greatoffers}&start=N&sz=60
+ *       ?cgid={vl-sale|pc-sale or pc-greatoffers}&start=N&sz=60
  *
  * The locale picks the price book (SEK / EUR / DKK), not geo-IP. Each tile
  * carries `data-product-info` JSON with `price` (ordinary) and `salesPrice`
@@ -36,10 +36,15 @@ export const decodeNordic = (s: string): string =>
 
 export type BestsellerSfccBrand = "vila" | "pieces";
 
-export const BESTSELLER_SFCC: Record<BestsellerSfccBrand, { origin: string; site: string; cgid: string }> = {
-  vila: { origin: "https://www.vila.com", site: "Sites-vl-Site", cgid: "vl-sale" },
-  // Pieces has no "sale" category; "Erbjudanden" (pc-greatoffers) is its markdown list.
-  pieces: { origin: "https://www.pieces.com", site: "Sites-pc-Site", cgid: "pc-greatoffers" },
+export const BESTSELLER_SFCC: Record<BestsellerSfccBrand, { origin: string; site: string; cgids: string[] }> = {
+  vila: { origin: "https://www.vila.com", site: "Sites-vl-Site", cgids: ["vl-sale"] },
+  /**
+   * Pieces switches between two markdown lists: "Erbjudanden" (pc-greatoffers)
+   * between sales, "Rea" (pc-sale) during one. 2026-12-19: the winter sale
+   * opened pc-sale and pc-greatoffers began answering HTTP 500 in SE/FI/DK
+   * (15 failed runs). The first list whose first page answers wins.
+   */
+  pieces: { origin: "https://www.pieces.com", site: "Sites-pc-Site", cgids: ["pc-sale", "pc-greatoffers"] },
 };
 
 export const BESTSELLER_SFCC_LOCALES: Partial<Record<CountryCode, string>> = { SE: "sv_SE", FI: "fi_FI", DK: "da_DK" };
@@ -50,10 +55,15 @@ const CAP = 1500;
 const PAUSE_MS = Number(process.env.BESTSELLER_SFCC_PAUSE_MS ?? 700);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export function gridUrl(brand: BestsellerSfccBrand, country: CountryCode, start: number): string {
+export function gridUrl(
+  brand: BestsellerSfccBrand,
+  country: CountryCode,
+  start: number,
+  cgid: string = BESTSELLER_SFCC[brand].cgids[0]!,
+): string {
   const s = BESTSELLER_SFCC[brand];
   const loc = BESTSELLER_SFCC_LOCALES[country]!;
-  return `${s.origin}/on/demandware.store/${s.site}/${loc}/Search-UpdateGrid?cgid=${s.cgid}&start=${start}&sz=${PAGE}`;
+  return `${s.origin}/on/demandware.store/${s.site}/${loc}/Search-UpdateGrid?cgid=${cgid}&start=${start}&sz=${PAGE}`;
 }
 
 /** Split a grid answer into one HTML chunk per tile. */
@@ -111,15 +121,34 @@ export async function listBestsellerSfcc(brand: BestsellerSfccBrand, country: Co
   if (!BESTSELLER_SFCC_LOCALES[country]) return [];
   const want = COUNTRIES[country].currency === "EUR" ? "EUR" : "KR";
   const byId = new Map<string, ProductRecord>();
-  for (let page = 0; page < MAX_PAGES && byId.size < CAP * 1.2; page++) {
-    if (page > 0) await sleep(PAUSE_MS);
-    const html = await getText(gridUrl(brand, country, page * PAGE), {
+  const fetchGrid = (start: number, cgid: string) =>
+    getText(gridUrl(brand, country, start, cgid), {
       country,
       headers: { "X-Requested-With": "XMLHttpRequest", Accept: "text/html" },
       timeoutMs: 30_000,
     });
+  // Pick the markdown list that is live now (see BESTSELLER_SFCC.pieces).
+  let cgid = "";
+  let first = "";
+  const errors: string[] = [];
+  for (const c of BESTSELLER_SFCC[brand].cgids) {
+    try {
+      const html = await fetchGrid(0, c);
+      if (tiles(html).length) {
+        cgid = c;
+        first = html;
+        break;
+      }
+      errors.push(`${c}: no tiles`);
+    } catch (e) {
+      errors.push(`${c}: ${(e as Error).message}`);
+    }
+  }
+  if (!cgid) throw new Error(`${brand}/${country}: sale grid returned no tiles (${errors.join("; ")})`);
+  for (let page = 0; page < MAX_PAGES && byId.size < CAP * 1.2; page++) {
+    if (page > 0) await sleep(PAUSE_MS);
+    const html = page === 0 ? first : await fetchGrid(page * PAGE, cgid);
     const ts = tiles(html);
-    if (page === 0 && !ts.length) throw new Error(`${brand}/${country}: sale grid returned no tiles`);
     const cur = pageCurrency(html);
     if (cur && cur !== want) throw new Error(`${brand}/${country}: page priced in ${cur}, want ${want}`);
     let fresh = 0;
