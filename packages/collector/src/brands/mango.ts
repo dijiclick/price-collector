@@ -308,6 +308,17 @@ export function isRetiredCategory(err: unknown): boolean {
   return /HTTP 404 |no catalog items/.test(String(err));
 }
 
+/**
+ * A sale section that answered 200 with zero entries is a finished sale, not a
+ * failed page — linked or not. IT and BE on 2026-12-20: the nav still linked
+ * the boys' and girls' sale sections, both `totalItems: 0`, so every run threw
+ * "2/5 sale PLPs failed" (15 runs) instead of falling through to see-all while
+ * women's (27) and men's (3) stragglers sat under MIN_SALE_PRODUCTS.
+ */
+export function isEmptyCategory(err: unknown): boolean {
+  return /no catalog items/.test(String(err));
+}
+
 /** Links matching /{path}/<kind>/..., e.g. kind "c" (categories) or "h" (sections). */
 function linksOf(html: string, site: MangoSite, kind: "c" | "h"): string[] {
   const re = new RegExp(`/${site.path}/${kind}/[a-zA-Z0-9/_-]+`, "g");
@@ -338,6 +349,7 @@ async function seedFrom(
       items = await fetchCatalog(hashOf(path), site);
     } catch (err) {
       if (optional.has(path) && isRetiredCategory(err)) continue;
+      if (!strict && isEmptyCategory(err)) continue;
       if (strict) throw err;
       failed++;
       continue;

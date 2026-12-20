@@ -16,6 +16,13 @@
  *     regular price) and `.sales .value[content]` (the sale price), USD.
  * Kept only when sale < list. Tiles with no strike price (gift sets "valued
  * at", full-price items) are dropped.
+ *
+ * Since ~2026-12-01 the Sale page has said "0 Products": the markdowns moved
+ * to Gifts & Sets, where the holiday sets carry a real strike price ("30%
+ * off! No code needed": The Hotel Beneville $168 → $117.60; 10 of the 26
+ * sets, runner probe 50659935824, 2026-12-20). That grid is read too, through
+ * `Search-UpdateGrid` — the category page itself stops at 18 tiles whatever
+ * `sz` asks. Same tile markup, same mapper; a set on both pages counts once.
  */
 import { cleanGallery, type ProductRecord } from "../types";
 import { getText } from "../http";
@@ -26,6 +33,7 @@ export const brand = "benefit";
 
 const SITE = "https://www.benefitcosmetics.com";
 export const SALE_URL = `${SITE}/en-us/sale?start=0&sz=120`;
+export const SETS_URL = `${SITE}/on/demandware.store/Sites-benco-us-Site/en_US/Search-UpdateGrid?cgid=giftsandvaluesets&start=0&sz=120`;
 const CAP = 1500;
 
 const ENT: Record<string, string> = {
@@ -100,15 +108,21 @@ export function parseBenefitGrid(html: string): ProductRecord[] {
 
 export async function listBenefit(country: CountryCode): Promise<ProductRecord[]> {
   if (country !== "US") return [];
-  const html = await getText(SALE_URL, {
-    country,
-    timeoutMs: 45_000,
-    headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9" },
-  });
-  const tiles = tilesOf(html).length;
+  const get = (url: string) =>
+    getText(url, {
+      country,
+      timeoutMs: 45_000,
+      headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9" },
+    });
+  const html = await get(SALE_URL);
+  // The sets grid is a bonus source: a failure there must not lose the Sale page.
+  const sets = await get(SETS_URL).catch(() => "");
+  const tiles = tilesOf(html).length + tilesOf(sets).length;
   if (!tiles) throw new Error(`benefit: the sale page had no product tiles (${html.length} bytes: ${html.slice(0, 80).replace(/\s+/g, " ")})`);
-  const all = parseBenefitGrid(html);
-  if (!all.length) throw new Error(`benefit: ${tiles} sale tiles but none with a strike price — the markup changed or the sale ended`);
+  const byId = new Map<string, ProductRecord>();
+  for (const r of [...parseBenefitGrid(html), ...parseBenefitGrid(sets)]) if (!byId.has(r.externalId)) byId.set(r.externalId, r);
+  const all = [...byId.values()];
+  if (!all.length) throw new Error(`benefit: ${tiles} sale/set tiles but none with a strike price — the markup changed or the sale ended`);
   return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
 }
 

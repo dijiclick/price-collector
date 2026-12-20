@@ -12,9 +12,15 @@
  * `SalePrice`; a row is kept only when sale < regular. `BrandName` is the maker,
  * `GenderIDs` the section, `I_HaveSoldOut` the stock flag. The payload carries
  * per-store size stock and is ~1.3 MB a page, so the walk is capped at 14 pages.
+ *
+ * 2026-12-20: the JSON service now answers 406 to every non-browser caller
+ * (GitHub runners, any header set; 15 failed runs), while the sale PAGE itself
+ * still serves 200 and server-renders the same payload as
+ * `var g_ssrJson = {...pagination, results...};` — `/ca/sale?page=N` carries
+ * page N (verified on a runner: page 2 and 14). The walk reads that instead.
  */
 import { cleanGallery, type ProductRecord } from "../types";
-import { getJson } from "../http";
+import { getText } from "../http";
 import { toMinor } from "../normalize";
 import type { CountryCode } from "../../../../lib/countries";
 
@@ -27,6 +33,40 @@ const CAP = 1500;
 const PAUSE_MS = 900;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** The sale page itself; it server-renders the grid JSON (see header). */
+export function htmlPageUrl(page: number): string {
+  return `${SITE}/ca/sale${page > 1 ? `?page=${page}` : ""}`;
+}
+
+/** The `g_ssrJson` object embedded in a sale page, or null. Pure. */
+export function ssrJson(html: string): any | null {
+  const at = html.indexOf("g_ssrJson");
+  if (at < 0) return null;
+  const start = html.indexOf("{", at);
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  for (let i = start; i < html.length; i++) {
+    const c = html[i];
+    if (inStr) {
+      if (c === "\\") i++;
+      else if (c === '"') inStr = false;
+    } else if (c === '"') inStr = true;
+    else if (c === "{" || c === "[") depth++;
+    else if (c === "}" || c === "]") {
+      if (--depth === 0) {
+        try {
+          return JSON.parse(html.slice(start, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** The JSON service the page script calls (406 to collectors since 2026-12; kept for reference/tests). */
 export function pageUrl(page: number): string {
   const q = new URLSearchParams({
     queryString: page > 1 ? `/ca/sale?page=${page}` : "/ca/sale",
@@ -90,7 +130,13 @@ export async function listSoftMoc(country: CountryCode): Promise<ProductRecord[]
   const byId = new Map<string, ProductRecord>();
   for (let page = 1; page <= PAGES; page++) {
     if (page > 1) await sleep(PAUSE_MS);
-    const d = await getJson<any>(pageUrl(page), { country, retries: 1, timeoutMs: 45_000, headers: { "X-Requested-With": "XMLHttpRequest" } });
+    const html = await getText(htmlPageUrl(page), {
+      country,
+      timeoutMs: 60_000,
+      headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+    });
+    const d = ssrJson(html);
+    if (!d) throw new Error(`softmoc: page ${page} carried no g_ssrJson (${html.length} bytes)`);
     const rows: any[] = Array.isArray(d?.results) ? d.results : [];
     if (!rows.length && page === 1) throw new Error("softmoc: sale grid returned no products");
     if (Number(d?.pagination?.CurrentPage) !== page && rows.length) throw new Error(`softmoc: asked page ${page}, got ${d?.pagination?.CurrentPage}`);

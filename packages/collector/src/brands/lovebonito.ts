@@ -26,6 +26,12 @@
  * SG, 2,006 in HK; page 30 of SG carried 34 reduced products of 40), so a
  * restricted sale page falls back to walking shop-all, where `mapHit` keeps
  * only the reduced colours as before.
+ *
+ * USER-AGENT (2026-12-20): Cloudflare in front of the service now answers the
+ * collector's default UA (exactly `Chrome/131.0.0.0`) with a 403 "Just a
+ * moment" challenge, from GitHub runners and from a home IP alike, while a
+ * current Chrome UA (or okhttp) gets the JSON. Two runs failed on it. The
+ * adapter sends its own current-Chrome UA.
  */
 import { cleanGallery, type ProductRecord, type SizeVariant } from "../types";
 import { getJson } from "../http";
@@ -47,6 +53,8 @@ const MAX_PAGES = 40;
 const PAUSE_MS = 400;
 const CAP = 1500;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Cloudflare challenges the shared Chrome/131 UA here; a current one passes (see header note). */
+export const LB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 /** The whole catalogue, walked when the sale page is restricted. */
 export const FALLBACK_KEY = "shop-all";
@@ -124,7 +132,7 @@ async function walk(country: CountryCode, urlKey: string | undefined, maxPages: 
   for (let page = 1; (page - 1) * PAGE < total; page++) {
     if (page > maxPages) throw new Error(`lovebonito/${country}: ${total} products, over ${maxPages} pages`);
     if (page > 1) await sleep(PAUSE_MS);
-    const d = await getJson<any>(pageUrl(country, page, urlKey), { country });
+    const d = await getJson<any>(pageUrl(country, page, urlKey), { country, headers: { "User-Agent": LB_UA } });
     if (page === 1 && !urlKey && isRestricted(d)) return "restricted";
     const hits: any[] | undefined = d?.result?.hits?.hits;
     if (!Array.isArray(hits)) throw new Error(`lovebonito/${country}: malformed page ${page}`);
