@@ -48,6 +48,7 @@ export function mapShopify(store: ShopifyStore, country: CountryCode, site: stri
   if (!p?.id || !p?.title || !vs.length) return null;
   if (/gift ?card|hediye ?kart/i.test(`${p.title} ${p.product_type ?? ""}`)) return null;
   if (store.skipTitle?.test(`${p.title} | ${p.product_type ?? ""}`)) return null;
+  if (store.skipHandle?.test(String(p.handle ?? ""))) return null;
   // Wholesale items ride in products.json but have no storefront page: every
   // Reebok US product tagged `f45-b2b` (F45 gym kit) answered 404, 15 of 15,
   // while the same feed's retail rows opened (2026-10-25).

@@ -31,6 +31,14 @@ export interface PriceRange {
 export interface PageFacts {
   title: string | null;
   prices: PagePrice[];
+  /**
+   * Prices the page's own JSON-LD types as a "was" price (priceType ListPrice
+   * or StrikethroughPrice), kept out of `prices`. Gina Tricot (2026-12-20)
+   * writes the Offer's `price` as the list price with a ListPrice spec beside
+   * it on every sale item, and renders the real sale price client-side only
+   * (20,00 € over 39,99 € in a browser; 39.99 alone in the html).
+   */
+  wasPrices?: PagePrice[];
   ranges: PriceRange[];
   /** Shopify.currency.active, or the og:price:currency, for the .js prices. */
   currency: string | null;
@@ -74,11 +82,16 @@ const decode = (s: string) =>
 /** Facts from a product page's html: JSON-LD offers, og/product price meta, the title. */
 export function pageFacts(html: string): PageFacts {
   const prices: PagePrice[] = [];
+  const wasPrices: PagePrice[] = [];
   const ranges: PriceRange[] = [];
-  const add = (v: unknown, c: string | null) => {
+  const push = (into: PagePrice[], v: unknown, c: string | null) => {
     const amount = priceToMinor(v);
-    if (amount !== null && !prices.some((p) => p.amount === amount && p.currency === c)) prices.push({ amount, currency: c });
+    if (amount !== null && !into.some((p) => p.amount === amount && p.currency === c)) into.push({ amount, currency: c });
   };
+  const add = (v: unknown, c: string | null) => push(prices, v, c);
+  const WAS = /(?:ListPrice|StrikethroughPrice)$/i;
+  const specs = (v: unknown): Record<string, unknown>[] =>
+    (Array.isArray(v) ? v : v ? [v] : []).filter((x): x is Record<string, unknown> => !!x && typeof x === "object");
   for (const m of html.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
     let doc: unknown;
     try {
@@ -92,8 +105,16 @@ export function pageFacts(html: string): PageFacts {
       const r = o as Record<string, unknown>;
       const type = String(r["@type"] ?? "");
       const c = cur(r.priceCurrency) ?? inherited;
+      if (/PriceSpecification$/.test(type) && WAS.test(String(r.priceType ?? ""))) {
+        push(wasPrices, r.price, c);
+        return;
+      }
       if (/Offer$/.test(type) || r.priceCurrency != null) {
-        if (r.price != null) add(r.price, c);
+        // An Offer whose own price IS the one its spec calls the list price.
+        const listed = specs(r.priceSpecification).some(
+          (x) => WAS.test(String(x.priceType ?? "")) && priceToMinor(x.price) !== null && priceToMinor(x.price) === priceToMinor(r.price),
+        );
+        if (r.price != null) push(listed ? wasPrices : prices, r.price, c);
         if (r.lowPrice != null) add(r.lowPrice, c);
         if (r.highPrice != null) add(r.highPrice, c);
         const low = priceToMinor(r.lowPrice);
@@ -116,8 +137,11 @@ export function pageFacts(html: string): PageFacts {
   const ogCurrency = cur(meta("og:price:currency|product:price:currency")[0]);
   // Skechers writes a colour range here, "79.99 - 105.00": each end is a price,
   // and read as one string the digits run together (7999105.00).
+  // A meta price equal to one the JSON-LD itself calls the list price is that
+  // list price (Gina Tricot writes product:price:amount = original_price = 39.99).
+  const isWas = (v: string) => wasPrices.some((w) => w.amount === priceToMinor(v) && (w.currency === null || ogCurrency === null || w.currency === ogCurrency));
   for (const v of meta("product:price:amount|og:price:amount|product:sale_price:amount"))
-    for (const part of v.split(/\s+[-–]\s+/)) add(part, ogCurrency);
+    for (const part of v.split(/\s+[-–]\s+/)) push(isWas(part) ? wasPrices : prices, part, ogCurrency);
   // A Turkish basket price printed beside the shelf price ("Sepette %20 İndirim"
   // then "3,511.92 TL" — Nişantaşı Shoes, 2026-11-05). The collector stores that
   // basket price, and it is in no JSON-LD or meta tag, so read the label.
@@ -127,6 +151,7 @@ export function pageFacts(html: string): PageFacts {
   return {
     title: t ? decode(t).slice(0, 200) : null,
     prices,
+    wasPrices,
     ranges,
     currency: cur(shopCur) ?? ogCurrency,
     shopify: /cdn\.shopify\.com|Shopify\.theme|Shopify\.shop\s*=/.test(html),

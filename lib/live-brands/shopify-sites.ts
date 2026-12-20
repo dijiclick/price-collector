@@ -21,6 +21,12 @@ export interface ShopifySite {
    */
   skipTitle?: RegExp;
   /**
+   * Handle pattern for rows the feed lists but the storefront 404s: Fenty
+   * keeps its other markets' listings (`…-refill-intl-3`, `…-eu`, `…-au-nz`)
+   * in every market's products.json, and each opened 404 (2026-12-20).
+   */
+  skipHandle?: RegExp;
+  /**
    * Multi-brand retailers: the product `vendor` is the real brand, stored as
    * the row's `maker` (lib/maker.ts) — "Nike at Livestock".
    */
@@ -75,7 +81,7 @@ export const SHOPIFY_STORES: ShopifySite[] = [
   // 39134646969 + 39134867271, no proxy) with /meta.json in USD/CAD, and the
   // runner's /variants/<id>.json price matched products.json.
   // Fenty: half its discounted rows are value sets priced against the parts.
-  { brand: "fentybeauty", sites: { US: "https://fentybeauty.com" }, skipTitle: /\b(sets?|duo|trio|kits?|vault|bundle|advent|value|\d+-piece)\b|^testing\b/i },
+  { brand: "fentybeauty", sites: { US: "https://fentybeauty.com" }, skipTitle: /\b(sets?|duo|trio|kits?|vault|bundle|advent|value|\d+-piece)\b|^testing\b/i, skipHandle: /-(?:intl(?:-\d+)?|eu(?:-copy)?|uk|au-nz)$/ },
   { brand: "baublebar", sites: { US: "https://www.baublebar.com" }, defaultGender: "kadin" },
   // Verified the same day, not in lib/brands.ts yet (inert until listed there).
   { brand: "petalandpup", sites: { US: "https://petalandpup.com" }, defaultGender: "kadin" },

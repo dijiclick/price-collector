@@ -135,7 +135,12 @@ export function marketOf(contentLanguage: string | null | undefined): string | n
 }
 
 /** Image urls that are a shop's "no photo" stand-in, not the product. */
-const PLACEHOLDER = /placeholder|no[-_]?image|noimage|image[-_]?not[-_]?available|no[-_]?photo|default[-_]?product|coming[-_]?soon/i;
+/**
+ * A placeholder photo, judged on whole words of the url: Gymshark names real
+ * product shots "…SingletVestColourplaceholder2A5B4P_BCWB_0197.jpg"
+ * (2026-12-20), and a bare substring match called that photo a placeholder.
+ */
+const PLACEHOLDER = /(?:^|[^a-z])(?:placeholders?|no[-_]?image|noimage|image[-_]?not[-_]?available|no[-_]?photo|default[-_]?product|coming[-_]?soon)(?![a-z])/i;
 
 export function imageState(url: string | null, r: LinkResult | null): { state: LinkState; note?: string } {
   if (!url) return { state: "bad", note: "no photo url" };
@@ -167,6 +172,7 @@ export function judgePrice(
   let note: string | undefined;
   if (all.some((p) => near(p, s.price))) price = "match";
   else if (all.length) price = "mismatch";
+  else if ((facts.wasPrices ?? []).some((p) => p.currency === null || p.currency === ours)) note = "the page states only its list price (JSON-LD ListPrice)";
   else note = others.length ? `shop answered in ${others.join("/")}` : facts.currency && facts.currency !== ours ? `shop answered in ${facts.currency}` : "no price on the page";
 
   let fake = false;
