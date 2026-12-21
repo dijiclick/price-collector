@@ -18,6 +18,11 @@
  * still serves 200 and server-renders the same payload as
  * `var g_ssrJson = {...pagination, results...};` — `/ca/sale?page=N` carries
  * page N (verified on a runner: page 2 and 14). The walk reads that instead.
+ *
+ * 2026-12-21: the sale page answers IIS "401 - Unauthorized" when pages come
+ * ~1 s apart (3 failed runs, died at page 8); 3 s apart every page is 200. The
+ * walk now waits 3 s between pages, retries a 401/429 page after a back-off,
+ * and keeps what it already has if a LATER page still refuses.
  */
 import { cleanGallery, type ProductRecord } from "../types";
 import { getText } from "../http";
@@ -30,7 +35,8 @@ const SITE = "https://www.softmoc.com";
 const API = `${SITE}/ca/jsonservices/json_itemgridandfilters_1.aspx`;
 const PAGES = 14;
 const CAP = 1500;
-const PAUSE_MS = 900;
+const PAUSE_MS = 3000;
+const RETRY_MS = [8000, 20000];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** The sale page itself; it server-renders the grid JSON (see header). */
@@ -125,16 +131,48 @@ export function mapSoftMoc(x: any): ProductRecord | null {
   };
 }
 
-export async function listSoftMoc(country: CountryCode): Promise<ProductRecord[]> {
+type Fetch = (url: string) => Promise<string>;
+
+const defaultFetch = (country: CountryCode): Fetch => (url) =>
+  getText(url, {
+    country,
+    timeoutMs: 60_000,
+    headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+  });
+
+/** Fetch one page, retrying the rate-limit answers (401/429) after a back-off. */
+export async function fetchPage(url: string, fetch: Fetch, waits: number[] = RETRY_MS): Promise<string> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(url);
+    } catch (err) {
+      const limited = /HTTP (401|429)\b/.test(String((err as Error)?.message ?? err));
+      if (!limited || attempt >= waits.length) throw err;
+      await sleep(waits[attempt]);
+    }
+  }
+}
+
+export async function listSoftMoc(
+  country: CountryCode,
+  opts: { fetch?: Fetch; pauseMs?: number; retryMs?: number[] } = {},
+): Promise<ProductRecord[]> {
   if (country !== "CA") return [];
+  const fetch = opts.fetch ?? defaultFetch(country);
   const byId = new Map<string, ProductRecord>();
   for (let page = 1; page <= PAGES; page++) {
-    if (page > 1) await sleep(PAUSE_MS);
-    const html = await getText(htmlPageUrl(page), {
-      country,
-      timeoutMs: 60_000,
-      headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
-    });
+    if (page > 1) await sleep(opts.pauseMs ?? PAUSE_MS);
+    let html: string;
+    try {
+      html = await fetchPage(htmlPageUrl(page), fetch, opts.retryMs);
+    } catch (err) {
+      // A later page that still refuses: keep the pages already read.
+      if (page > 1 && byId.size) {
+        console.warn(`softmoc: stopped at page ${page}: ${(err as Error)?.message ?? err}`);
+        break;
+      }
+      throw err;
+    }
     const d = ssrJson(html);
     if (!d) throw new Error(`softmoc: page ${page} carried no g_ssrJson (${html.length} bytes)`);
     const rows: any[] = Array.isArray(d?.results) ? d.results : [];
