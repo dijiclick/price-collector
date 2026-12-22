@@ -98,10 +98,22 @@ export function mapConverseTile(tile: string): ProductRecord | null {
 
 export const tilesOf = (html: string): string[] => html.split('<div class="product-tile flex').slice(1);
 
+/**
+ * Where the grid's own "Load More" button continues, or null on the last page.
+ * 2026-12-22: the first page gained an interrupter (a content slot,
+ * `interrupterSize=1`), so it holds 47 tiles and page 2 starts at 47 — reading
+ * 47 < 48 as "last page" left 28 rows of ~480 for 4 runs.
+ */
+export function nextStart(html: string): number | null {
+  const url = html.match(/class="infinite-trigger\b[^"]*"[^>]*data-page-url="([^"]+)"/)?.[1];
+  const n = url ? Number(decodeEntities(url).match(/[?&]start=(\d+)/)?.[1]) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
 export async function listConverseUs(country: CountryCode): Promise<ProductRecord[]> {
   if (country !== "US") return [];
   const byId = new Map<string, ProductRecord>();
-  for (let start = 0, req = 0; req < MAX_REQ && byId.size < CAP; start += PAGE, req++) {
+  for (let start = 0, req = 0; req < MAX_REQ && byId.size < CAP; req++) {
     if (req) await new Promise((r) => setTimeout(r, 800));
     const html = await getText(saleGridUrl(start), { country, headers: CONVERSE_HEADERS, timeoutMs: 45_000 });
     const tiles = tilesOf(html);
@@ -112,7 +124,9 @@ export async function listConverseUs(country: CountryCode): Promise<ProductRecor
       const r = mapConverseTile(t);
       if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
     }
-    if (tiles.length < PAGE || !seen) break;
+    const next = nextStart(html);
+    if (!tiles.length || !seen || next == null || next <= start) break;
+    start = next;
   }
   return [...byId.values()].slice(0, CAP);
 }

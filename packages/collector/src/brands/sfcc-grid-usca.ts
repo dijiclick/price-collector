@@ -116,6 +116,11 @@ export function sfraPrices(tile: string): Prices | null {
     [...tile.matchAll(new RegExp(`class="${cls.source}[^"]*"[^>]*>[\\s\\S]{0,500}?content="([\\d.,]+)"`, "g"))].map((m) => dollars(m[1]));
   // A price written in another currency is not ours to read.
   if (/(?:&pound;|£|€|&euro;)\s*\d/.test(tile)) return null;
+  // "From $9.60" over "$23.99" (Hot Topic, 2026-12-22): the sales value is the
+  // cheapest size of a range whose top the tile does not print — the PDP sells
+  // the style at $23.99 — so there is no single was/now pair (quality check:
+  // 5/5 sampled deals priced $7.20 by us, $23.99 by the shop).
+  if (/class="from-keyword\b/.test(tile)) return null;
   return fold(block(/sales\b/), block(/strike-through\b/));
 }
 
@@ -338,7 +343,8 @@ export const GRID_USCA: Record<GridUscaBrand, GridSite> = {
       },
     },
     pageSize: 60,
-    maxCalls: 40,
+    // 43 calls on 2026-12-22 once "From" tiles stopped counting toward the caps.
+    maxCalls: 60,
     cap: 1500,
     tileStart: /<div class="product" data-pid=/,
     parse: parseHotTopicTile,

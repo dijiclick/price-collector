@@ -61,6 +61,11 @@ interface Site {
   parse: (tile: string) => Tile | null;
   /** Tiles per call when the storefront ignores `sz` (GUESS answers 20 whatever is asked). */
   pageSize?: number;
+  /**
+   * Walked only when the sale sections hold no markdown at all (sale over or
+   * its category emptied): the catalogue, tracked at full price.
+   */
+  fallback?: Section[];
 }
 interface Section { query: string; gender: Gender; max: number }
 
@@ -176,6 +181,10 @@ export const SFRA_GULF: Record<SfraGulfBrand, Site> = {
     // men and kids on all three shops (AE 425, SA 299, KW 332 rows vs 113/112
     // before); the tile's item_category gives the gender.
     sections: [{ query: "cgid=sale", gender: null, max: 1400 }],
+    // 2026-12-22: gap.sa's sale ended and cgid=sale now answers an empty grid
+    // (2,193 bytes, 0 tiles, 6 failed runs) and the menu has no Sale link; the
+    // whole catalogue (cgid=root, the menu's "shop all") is tracked at full price.
+    fallback: [{ query: "cgid=root", gender: null, max: 1400 }],
     parse: parseGap,
   },
   // Banana Republic UAE: the same Al Tayer storefront template as GAP (no SA shop; the KW site has no sale grid).
@@ -323,27 +332,34 @@ export async function listSfraGulf(brand: SfraGulfBrand, country: CountryCode): 
   const full = new Map<string, ProductRecord>();
   const size = site.pageSize ?? PAGE;
   const sections = typeof site.sections === "function" ? site.sections(country) : site.sections;
-  for (const s of sections) {
-    let kept = 0;
-    const pages = Math.ceil(s.max / size) + 2;
-    for (let p = 0; p < pages && kept < s.max; p++) {
-      if (requests++ > 0) await sleep(PAUSE_MS);
-      const html = await getText(gridUrl(m, s.query, p * size, size), {
-        country, retries: 2, timeoutMs: 60_000, headers: { "X-Requested-With": "XMLHttpRequest", Accept: "text/html, */*" },
-      });
-      const tiles = splitTiles(html);
-      tilesSeen += tiles.length;
-      for (const tile of tiles) {
-        if (kept >= s.max) break;
-        const f = byId.size === 0 && full.size < s.max ? mapSfraGulf(brand, country, tile, s.gender, true) : null;
-        if (f && f.listPrice == null && !full.has(f.externalId)) full.set(f.externalId, f);
-        const r = mapSfraGulf(brand, country, tile, s.gender);
-        if (!r || byId.has(r.externalId)) continue;
-        byId.set(r.externalId, r);
-        kept++;
+  const walk = async (list: Section[]) => {
+    for (const s of list) {
+      let kept = 0;
+      const pages = Math.ceil(s.max / size) + 2;
+      for (let p = 0; p < pages && kept < s.max; p++) {
+        if (requests++ > 0) await sleep(PAUSE_MS);
+        const html = await getText(gridUrl(m, s.query, p * size, size), {
+          country, retries: 2, timeoutMs: 60_000, headers: { "X-Requested-With": "XMLHttpRequest", Accept: "text/html, */*" },
+        });
+        const tiles = splitTiles(html);
+        tilesSeen += tiles.length;
+        for (const tile of tiles) {
+          if (kept >= s.max) break;
+          const f = byId.size === 0 && full.size < s.max ? mapSfraGulf(brand, country, tile, s.gender, true) : null;
+          if (f && f.listPrice == null && !full.has(f.externalId)) full.set(f.externalId, f);
+          const r = mapSfraGulf(brand, country, tile, s.gender);
+          if (!r || byId.has(r.externalId)) continue;
+          byId.set(r.externalId, r);
+          kept++;
+        }
+        if (tiles.length < size) break;
       }
-      if (tiles.length < size) break;
     }
+  };
+  await walk(sections);
+  if (byId.size === 0 && site.fallback) {
+    full.clear();
+    await walk(site.fallback);
   }
   if (!tilesSeen) throw new Error(`${brand}/${country}: the sale grid returned no tiles`);
   // The sale is over but the grid still lists its items at full price (GAP SA
