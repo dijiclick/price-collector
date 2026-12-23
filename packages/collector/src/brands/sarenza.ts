@@ -64,7 +64,10 @@ export const SARENZA_MARKETS: Partial<Record<CountryCode, { site: string; locale
   NL: { site: "SarenzaNL", locale: "nl-NL", currency: "EUR", path: "/nl/nl" },
 };
 
-const SALE_CATEGORIES = ["soldes", "blackfriday", "promo"];
+// `sale` (2026-12-23): DE's event shelves soldes/blackfriday/promo all answer
+// total 0 (2 runs at 0 rows) while `sale` holds 13,269 hits, every one struck;
+// NL has it too (13,280). Read first: an all-markdown shelf fills the run fastest.
+const SALE_CATEGORIES = ["sale", "soldes", "blackfriday", "promo"];
 /** Below this many in-stock reduced rows, full-price rows seen on the walk are kept too. */
 const FULL_PRICE_BELOW = 300;
 const WALKS: { genderRefine: string; target: number; pages: number }[] = [

@@ -109,14 +109,20 @@ export const marketHeaders = (country: CountryCode) => ({
   cookie: `localization=${country}; cart_currency=${COUNTRIES[country].currency}`,
 });
 
-/** The feed to walk: one collection when the store names one for this market, else the whole catalogue. */
-export function feedUrl(store: ShopifyStore, site: string, country: CountryCode, n: number): string {
-  const handle = store.collections?.[country];
+/** The collection handles to walk for a market; `[undefined]` = the whole catalogue. */
+export function feedHandles(store: ShopifyStore, country: CountryCode): (string | undefined)[] {
+  const h = store.collections?.[country];
+  const list = (Array.isArray(h) ? h : [h]).filter((x): x is string => !!x);
+  return list.length ? list : [undefined];
+}
+
+/** The feed to walk: a collection when the store names one for this market (the first, unless `handle` picks), else the whole catalogue. */
+export function feedUrl(store: ShopifyStore, site: string, country: CountryCode, n: number, handle = feedHandles(store, country)[0]): string {
   return `${site}${handle ? `/collections/${handle}` : ""}/products.json?limit=${store.pageSize ?? 250}&page=${n}`;
 }
 
-async function page(store: ShopifyStore, site: string, n: number, country: CountryCode): Promise<any[] | null> {
-  const url = feedUrl(store, site, country, n);
+async function page(store: ShopifyStore, site: string, n: number, country: CountryCode, handle: string | undefined): Promise<any[] | null> {
+  const url = feedUrl(store, site, country, n, handle);
   for (let attempt = 0; attempt < 3; attempt++) {
     const data = await getJson<any>(url, { retries: 0, country, headers: marketHeaders(country) }).catch(() => null);
     if (Array.isArray(data?.products)) return data.products;
@@ -132,30 +138,35 @@ export async function listShopify(store: ShopifyStore, country: CountryCode): Pr
   const byId = new Map<string, ProductRecord>();
   const full = new Map<string, ProductRecord>();
   const seen = new Set<string>();
-  for (let n = 1; n <= MAX_PAGES; n++) {
-    if (n > 1) await sleep(PAUSE_MS);
-    const rows = await page(store, site, n, country);
-    if (rows === null) {
-      if (byId.size === 0 && n === 1) throw new Error(`${store.brand}/${country}: products.json refused`);
-      break;
+  const handles = feedHandles(store, country);
+  let refused = 0;
+  for (const handle of handles) {
+    for (let n = 1; n <= MAX_PAGES; n++) {
+      if (n > 1 || handle !== handles[0]) await sleep(PAUSE_MS);
+      const rows = await page(store, site, n, country, handle);
+      if (rows === null) {
+        if (n === 1) refused++;
+        break;
+      }
+      if (rows.length === 0) break;
+      let fresh = 0;
+      for (const p of rows) {
+        if (p?.id != null && !seen.has(String(p.id))) { seen.add(String(p.id)); fresh++; }
+        const r = mapShopify(store, country, site, p);
+        if (r && r.listPrice != null) byId.set(r.externalId, r);
+        else if (r && store.fullPriceTopUp && r.inStock && full.size < cap) full.set(r.externalId, r);
+      }
+      // A short page is not always the last: Shopify drops products hidden from
+      // the channel AFTER paging, so a full page can come back 249 of 250
+      // (Tuckernuck 2026-11-11: page 1 had 249, the catalogue 3,499, the walk
+      // stopped there with 0 deals). Only a page well under the limit, or one
+      // that repeats what was already read, ends the walk.
+      if (rows.length < (store.pageSize ?? 250) * 0.9 || fresh === 0) break;
+      // A sale collection can be thousands deep: stop once the cap is full of in-stock rows.
+      if (handle && [...byId.values()].filter((r) => r.inStock).length >= cap) break;
     }
-    if (rows.length === 0) break;
-    let fresh = 0;
-    for (const p of rows) {
-      if (p?.id != null && !seen.has(String(p.id))) { seen.add(String(p.id)); fresh++; }
-      const r = mapShopify(store, country, site, p);
-      if (r && r.listPrice != null) byId.set(r.externalId, r);
-      else if (r && store.fullPriceTopUp && r.inStock && full.size < cap) full.set(r.externalId, r);
-    }
-    // A short page is not always the last: Shopify drops products hidden from
-    // the channel AFTER paging, so a full page can come back 249 of 250
-    // (Tuckernuck 2026-11-11: page 1 had 249, the catalogue 3,499, the walk
-    // stopped there with 0 deals). Only a page well under the limit, or one
-    // that repeats what was already read, ends the walk.
-    if (rows.length < (store.pageSize ?? 250) * 0.9 || fresh === 0) break;
-    // A sale collection can be thousands deep: stop once the cap is full of in-stock rows.
-    if (store.collections?.[country] && [...byId.values()].filter((r) => r.inStock).length >= cap) break;
   }
+  if (byId.size === 0 && refused > 0) throw new Error(`${store.brand}/${country}: products.json refused`);
   const all = [...byId.values()];
   const deals = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, cap);
   if (!store.fullPriceTopUp || deals.length >= cap) return deals;

@@ -24,7 +24,10 @@ export const brand = "merrell";
 
 const SITES: Partial<Record<CountryCode, { base: string; categories: string[]; currency: string }>> = {
   US: { base: "https://www.merrell.com/US/en", categories: ["seasonal-sale"], currency: "USD" },
-  CA: { base: "https://www.merrell.com/CA/en_CA", categories: ["seasonal-sale", "clearance-sale"], currency: "CAD" },
+  // CA 2026-12-23: the seasonal sale moved to `boxing-week-sale` (seasonal-sale
+  // shows 1 tile, 6 runs at ~110 of ~237 rows). Event categories come and go,
+  // so a category that is gone or empty is skipped, not fatal.
+  CA: { base: "https://www.merrell.com/CA/en_CA", categories: ["boxing-week-sale", "seasonal-sale", "clearance-sale"], currency: "CAD" },
 };
 const CAP = 1500;
 const PAGE = 48;
@@ -128,28 +131,44 @@ export async function listMerrell(country: CountryCode): Promise<ProductRecord[]
   if (!site) return [];
   const byId = new Map<string, ProductRecord>();
   let requests = 0;
+  const skipped: string[] = [];
   for (const cat of site.categories) {
-    let total: number | null = null;
-    let start = 0;
-    for (let page = 0; ; page++) {
-      if (page >= MAX_PAGES) throw new Error(`merrell/${country}: ${cat} exceeds ${MAX_PAGES} pages`);
-      if (requests++ > 0) await sleep(PAUSE_MS);
-      // The site serves at most 48 tiles a request whatever `sz` asks for, so `start` steps by what came back.
-      const url = `${site.base}/${cat}/?sz=${PAGE}&start=${start}&format=ajax`;
-      const html = await getText(url, { country, timeoutMs: 45_000, retries: 2 });
-      const p = parseMerrellGrid(html, country);
-      if (page === 0) {
-        total = p.total;
-        if (!p.tiles) throw new Error(`merrell/${country}: ${cat} returned no product grid`);
-      }
-      for (const r of p.rows) if (!byId.has(r.externalId)) byId.set(r.externalId, r);
-      start += p.tiles;
-      if (!p.tiles || (total != null && start >= total) || (total == null && p.tiles < PAGE)) break;
+    try {
+      requests = await walkCategory(site, cat, country, byId, requests);
+    } catch (e: any) {
+      skipped.push(`${cat}: ${e?.message ?? e}`);
     }
   }
   const all = [...byId.values()];
-  if (!all.length) throw new Error(`merrell/${country}: 0 reduced tiles in ${site.categories.join(", ")}`);
+  if (!all.length) throw new Error(`merrell/${country}: 0 reduced tiles in ${site.categories.join(", ")}${skipped.length ? ` (${skipped.join("; ")})` : ""}`);
   return all.slice(0, CAP);
+}
+
+async function walkCategory(
+  site: { base: string },
+  cat: string,
+  country: CountryCode,
+  byId: Map<string, ProductRecord>,
+  requests: number,
+): Promise<number> {
+  let total: number | null = null;
+  let start = 0;
+  for (let page = 0; ; page++) {
+    if (page >= MAX_PAGES) throw new Error(`merrell/${country}: ${cat} exceeds ${MAX_PAGES} pages`);
+    if (requests++ > 0) await sleep(PAUSE_MS);
+    // The site serves at most 48 tiles a request whatever `sz` asks for, so `start` steps by what came back.
+    const url = `${site.base}/${cat}/?sz=${PAGE}&start=${start}&format=ajax`;
+    const html = await getText(url, { country, timeoutMs: 45_000, retries: 2 });
+    const p = parseMerrellGrid(html, country);
+    if (page === 0) {
+      total = p.total;
+      if (!p.tiles) throw new Error(`merrell/${country}: ${cat} returned no product grid`);
+    }
+    for (const r of p.rows) if (!byId.has(r.externalId)) byId.set(r.externalId, r);
+    start += p.tiles;
+    if (!p.tiles || (total != null && start >= total) || (total == null && p.tiles < PAGE)) break;
+  }
+  return requests;
 }
 
 export const listProducts = listMerrell;

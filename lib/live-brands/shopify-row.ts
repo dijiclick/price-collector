@@ -57,7 +57,8 @@ export const SHOPIFY_ROW: ShopifySite[] = [
   { brand: "nimble", sites: { AU: "https://www.nimbleactivewear.com" }, defaultGender: "kadin" },
   { brand: "kivari", sites: { AU: "https://www.kivari.com.au" }, collections: { AU: "sale" }, defaultGender: "kadin" },
   { brand: "elkthelabel", sites: { AU: "https://www.elkthelabel.com" }, collections: { AU: "womens-sale-items" }, defaultGender: "kadin" },
-  { brand: "afends", sites: { AU: "https://afends.com" }, collections: { AU: "all-sale" } },
+  // Afends: `all-sale` answers 0 rows since ~12-20; the sale is now `womens-sale` (325) + `mens-sale-all` (245).
+  { brand: "afends", sites: { AU: "https://afends.com" }, collections: { AU: ["womens-sale", "mens-sale-all"] } },
   { brand: "thrills", sites: { AU: "https://thrills.co" }, collections: { AU: "sale" } },
   { brand: "ripcurl", sites: { AU: "https://www.ripcurl.com.au" }, collections: { AU: "sale" } },
   { brand: "billabong", sites: { AU: "https://www.billabong.com.au" }, collections: { AU: "sale" } },

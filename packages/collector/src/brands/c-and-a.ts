@@ -46,6 +46,21 @@ export const CANDA_SALE: { ipimId: string; gender: ProductRecord["gender"] }[] =
   { ipimId: "7-4", gender: "cocuk" },
 ];
 
+/**
+ * The whole catalogue (Damen 1, Herren 2, Kinder 3, Babys 4), walked at full
+ * price when the Sale tree is empty. Belgium bans sales announcements in its
+ * pre-sale weeks (sperperiode, ~Dec 1 – Jan 3, and again before July): on
+ * 2026-12-23 every BE Sale node answered productCount 0 and /be/nl/shop/sale
+ * 404'd, while 1/2/3/4 held 3,669 / 1,722 / 1,724 / 616 products (8 failed
+ * runs). Same between-sales fallback as COS and Gullfunn.
+ */
+export const CANDA_CATALOGUE: { ipimId: string; gender: ProductRecord["gender"] }[] = [
+  { ipimId: "1", gender: "kadin" },
+  { ipimId: "2", gender: "erkek" },
+  { ipimId: "3", gender: "cocuk" },
+  { ipimId: "4", gender: "cocuk" },
+];
+
 export const LIST_QUERY =
   "query list($ipimId:String,$page:Int){list(page:$page ipimId:$ipimId){ipimId page productCount " +
   "products{usim uri name categoryIpimId flag variants{uri isAvailable color{colorCode label} " +
@@ -76,11 +91,12 @@ export function candaSizes(sizes: unknown): SizeVariant[] {
   return out;
 }
 
-/** One list product → one record per DISCOUNTED colour variant. Pure. */
+/** One list product → one record per DISCOUNTED colour variant (every variant with `fullPrice`). Pure. */
 export function mapCanda(
   country: CountryCode,
   p: any,
   gender: ProductRecord["gender"] = null,
+  fullPrice = false,
 ): ProductRecord[] {
   const usim = typeof p?.usim === "string" ? p.usim : "";
   const name = String(p?.name ?? "").trim();
@@ -89,7 +105,8 @@ export function mapCanda(
   for (const v of Array.isArray(p.variants) ? p.variants : []) {
     const price = Number(v?.price?.grossPrice);
     const strike = Number(v?.price?.strikePrice);
-    if (!Number.isFinite(price) || price <= 0 || !(Number.isFinite(strike) && strike > price)) continue;
+    const marked = Number.isFinite(strike) && strike > price;
+    if (!Number.isFinite(price) || price <= 0 || !(marked || fullPrice)) continue;
     const code = String(v?.color?.colorCode ?? "").trim();
     const colorName = typeof v?.color?.label === "string" && v.color.label.trim() ? v.color.label.trim() : null;
     const sizes = candaSizes(v.sizes);
@@ -105,7 +122,7 @@ export function mapCanda(
       imageUrl,
       images: cleanGallery(imgs, imageUrl),
       price: toMinor(price),
-      listPrice: toMinor(strike),
+      listPrice: marked ? toMinor(strike) : null,
       currency: String(v.price.currency ?? COUNTRIES[country].currency),
       inStock: sizes.length ? sizes.some((s) => s.availability !== "out_of_stock") : v.isAvailable !== false,
       category: null,
@@ -136,11 +153,23 @@ async function listPage(country: CountryCode, ipimId: string, page: number): Pro
 
 export async function listCanda(country: CountryCode, maxProducts = 1500): Promise<ProductRecord[]> {
   if (!CANDA_MARKETS[country]) return [];
+  const sale = await walkCanda(country, CANDA_SALE, maxProducts, false);
+  if (sale.length) return sale;
+  // An empty Sale tree is a finished (or not yet allowed) sale: track the catalogue at full price.
+  return walkCanda(country, CANDA_CATALOGUE, maxProducts, true);
+}
+
+async function walkCanda(
+  country: CountryCode,
+  slices: { ipimId: string; gender: ProductRecord["gender"] }[],
+  maxProducts: number,
+  fullPrice: boolean,
+): Promise<ProductRecord[]> {
   const byId = new Map<string, ProductRecord>();
   // First page of every slice: sizes the slices so the cap is shared fairly.
   const streams: { ipimId: string; gender: ProductRecord["gender"]; page: number; pages: number; quota: number; taken: number }[] = [];
   let total = 0;
-  for (const s of CANDA_SALE) {
+  for (const s of slices) {
     if (streams.length) await sleep(PAUSE_MS);
     const data = await listPage(country, s.ipimId, 0).catch(() => null);
     const list = data?.data?.list;
@@ -149,10 +178,10 @@ export async function listCanda(country: CountryCode, maxProducts = 1500): Promi
     const per = (list.products ?? []).length || 60;
     total += count;
     const st = { ipimId: s.ipimId, gender: s.gender, page: 1, pages: Math.ceil(count / per), quota: count, taken: 0 };
-    for (const p of list.products ?? []) for (const r of mapCanda(country, p, s.gender)) if (!byId.has(r.externalId)) (byId.set(r.externalId, r), st.taken++);
+    for (const p of list.products ?? []) for (const r of mapCanda(country, p, s.gender, fullPrice)) if (!byId.has(r.externalId)) (byId.set(r.externalId, r), st.taken++);
     streams.push(st);
   }
-  if (!streams.length) throw new Error(`c-and-a/${country}: sale list refused`);
+  if (!streams.length) throw new Error(`c-and-a/${country}: ${fullPrice ? "catalogue" : "sale"} list refused`);
   for (const s of streams) s.quota = total > 0 ? Math.ceil((maxProducts * s.quota) / total) : maxProducts;
 
   let requests = streams.length;
@@ -173,7 +202,7 @@ export async function listCanda(country: CountryCode, maxProducts = 1500): Promi
         s.pages = 0;
         continue;
       }
-      for (const p of prods) for (const r of mapCanda(country, p, s.gender)) if (!byId.has(r.externalId)) (byId.set(r.externalId, r), s.taken++);
+      for (const p of prods) for (const r of mapCanda(country, p, s.gender, fullPrice)) if (!byId.has(r.externalId)) (byId.set(r.externalId, r), s.taken++);
     }
   }
   const all = [...byId.values()];

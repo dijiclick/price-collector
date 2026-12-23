@@ -37,9 +37,11 @@ export interface ShopifySite {
    * Walk `/collections/<handle>/products.json` instead of the whole catalogue
    * (2026-11-10): for stores too large for the 40-page walk (Culture Kings,
    * Myer-size multi-brand shops), the sale collection is read directly. Rows
-   * are still kept only when compare-at > price.
+   * are still kept only when compare-at > price. Several handles are walked in
+   * turn (Afends 2026-12-23: `all-sale` emptied, the sale now lives in
+   * `womens-sale` + `mens-sale-all`).
    */
-  collections?: Partial<Record<CountryCode, string>>;
+  collections?: Partial<Record<CountryCode, string | string[]>>;
   /** Multi-brand store: the product's `vendor` is the real brand (`maker`). */
   vendorIsMaker?: boolean;
   /** Products per call (default 250) — smaller for stores whose rows are huge (WEGO: ~40 KB a product). */

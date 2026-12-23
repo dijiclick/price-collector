@@ -39,11 +39,25 @@ interface Shop {
   site: string;
   shopId: string;
   query: string;
+  /**
+   * Listing pages whose tiles carry the price the shop shows today. Set where
+   * the PersonaClick feed lags the site: on 2026-12-23 Tommy moved its sale
+   * from 40%/30% to 50%/40% and the feed still said 40%/30% for every sampled
+   * row (quality bad: 5/5 "ours 3.719,40, shop 3.099,50"). The three
+   * "yeni gelenler" listings hold the whole catalogue (1,028 + 1,268 + 284) and
+   * take `?ps=500`.
+   */
+  listings?: string[];
 }
 
 export const PVH_TR: Record<PvhTrBrand, Shop> = {
   calvinklein: { site: "https://tr.calvinklein.com", shopId: "b287fbbb905f71c26d35797140e15c", query: "calvin" },
-  tommyhilfiger: { site: "https://tr.tommy.com", shopId: "664f5176dd5e00d440b1054e7903b4", query: "tommy" },
+  tommyhilfiger: {
+    site: "https://tr.tommy.com",
+    shopId: "664f5176dd5e00d440b1054e7903b4",
+    query: "tommy",
+    listings: ["/kadin-yeni-gelenler", "/erkek-yeni-gelenler", "/cocuk-yeni-gelenler"],
+  },
 };
 
 const PAGE_SIZE = 200;
@@ -51,6 +65,10 @@ const MAX_PAGES = Number(process.env.PVHTR_MAX_PAGES ?? 12);
 const CAP = Number(process.env.PVHTR_MAX_PRODUCTS ?? 1500);
 const DETAIL_LIMIT = Number(process.env.PVHTR_DETAIL_LIMIT ?? 40);
 const CONCURRENCY = 3;
+const LISTING_PS = 500;
+const LISTING_MAX_PAGES = 6;
+const PRICE_PDP_LIMIT = Number(process.env.PVHTR_PRICE_PDP_LIMIT ?? 400);
+const PRICE_PDP_BUDGET_MS = Number(process.env.PVHTR_PRICE_PDP_BUDGET_MS ?? 90_000);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const searchUrl = (brand: PvhTrBrand, page: number): string => {
@@ -141,12 +159,82 @@ export function pdpSizes(html: string): SizeVariant[] {
   return out;
 }
 
+const trMoney = (s: string): number | null => {
+  const n = Number(s.replace(/<[^>]+>/g, "").replace(/[^\d.,]/g, "").replace(/\./g, "").replace(",", "."));
+  return Number.isFinite(n) && n > 0 ? toMinor(n) : null;
+};
+
+export interface ShopPrice {
+  price: number;
+  listPrice: number | null;
+}
+
+/**
+ * The price block the shop renders, on a tile or a PDP:
+ * `<div class="p-price"><span class="new-price">3.099,50 TL</span><span class="old-price">6.199,00 TL</span></div>`
+ * (the PDP wraps the number in `<span class="productp">`), or `one-price` for
+ * a full-price item. Pure; `null` without a readable price.
+ */
+export function shopPrice(block: string): ShopPrice | null {
+  const span = (cls: string) => {
+    const m = new RegExp(`<span class="${cls}">([\\s\\S]*?)TL`).exec(block);
+    return m ? trMoney(m[1]) : null;
+  };
+  const now = span("new-price") ?? span("one-price");
+  if (now == null) return null;
+  const old = span("old-price");
+  return { price: now, listPrice: old != null && old > now ? old : null };
+}
+
+/** Every tile on a listing page: product path ("/kadin-…_200565") -> shown price. Pure. */
+export function tilePrices(html: string): Map<string, ShopPrice> {
+  const out = new Map<string, ShopPrice>();
+  for (const seg of html.split('data-js="p-item"').slice(1)) {
+    const path = /href="(\/[^"?#]+_\d+)"/.exec(seg)?.[1];
+    const block = /<div class="p-price">([\s\S]*?)<\/div>/.exec(seg)?.[1];
+    const p = block ? shopPrice(block) : null;
+    if (path && p && !out.has(path)) out.set(path, p);
+  }
+  return out;
+}
+
+/** The PDP's own price block. Pure. */
+export const pdpPrice = (html: string): ShopPrice | null => {
+  const block = /<div class="p-price">([\s\S]*?)<\/div>/.exec(html)?.[1];
+  return block ? shopPrice(block) : null;
+};
+
+const tileCount = (html: string) => html.split('data-js="p-item"').length - 1;
+
+/** Today's shown prices from the shop's listings; empty when every page fails (feed prices stand). */
+async function listingPrices(shop: Shop): Promise<Map<string, ShopPrice>> {
+  const all = new Map<string, ShopPrice>();
+  await Promise.all(
+    (shop.listings ?? []).map(async (path) => {
+      for (let page = 1; page <= LISTING_MAX_PAGES; page++) {
+        const html = await getText(`${shop.site}${path}?ps=${LISTING_PS}&p=${page}`, { timeoutMs: 60_000, retries: 1 }).catch(() => null);
+        if (!html) return;
+        for (const [k, v] of tilePrices(html)) if (!all.has(k)) all.set(k, v);
+        // Past the last page the site answers the last page again, so a short page ends it.
+        if (tileCount(html) < LISTING_PS) return;
+      }
+    }),
+  );
+  return all;
+}
+
+const applyPrice = (r: ProductRecord, p: ShopPrice) => {
+  r.price = p.price;
+  r.listPrice = p.listPrice;
+};
+
 async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>) {
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));
 }
 
 export async function listPvhTr(brand: PvhTrBrand): Promise<ProductRecord[]> {
+  const shop = PVH_TR[brand];
   const byId = new Map<string, ProductRecord>();
   let rowsSeen = 0;
   for (let page = 1; page <= MAX_PAGES; page++) {
@@ -159,15 +247,46 @@ export async function listPvhTr(brand: PvhTrBrand): Promise<ProductRecord[]> {
     rowsSeen += rows.length;
     for (const p of rows) {
       const r = mapPvhTr(brand, p);
-      if (r && r.listPrice != null && !byId.has(r.externalId)) byId.set(r.externalId, r);
+      if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
     }
     if (rows.length < PAGE_SIZE) break;
   }
   if (rowsSeen === 0) throw new Error(`${brand}/TR: PersonaClick search returned no products`);
-  const records = [...byId.values()].slice(0, CAP);
+
+  // Where the feed lags the site, the price the shop shows wins (listing tile, else the PDP).
+  const pdpDone = new Set<ProductRecord>();
+  if (shop.listings?.length) {
+    const shown = await listingPrices(shop);
+    if (shown.size) {
+      const unseen: ProductRecord[] = [];
+      for (const r of byId.values()) {
+        const p = shown.get(r.url.slice(shop.site.length));
+        if (p) applyPrice(r, p);
+        else if (r.listPrice != null) unseen.push(r);
+      }
+      const started = Date.now();
+      await pool(unseen.slice(0, PRICE_PDP_LIMIT), 5, async (r) => {
+        if (Date.now() - started > PRICE_PDP_BUDGET_MS) return;
+        const html = await getText(r.url, { timeoutMs: 20_000 }).catch(() => null);
+        const p = html ? pdpPrice(html) : null;
+        if (!html || !p) return;
+        applyPrice(r, p);
+        pdpDone.add(r);
+        const sizes = pdpSizes(html);
+        if (sizes.length) {
+          r.variants = { colors: r.colorName ? [r.colorName] : [], sizes };
+          r.sizesInStockOnly = undefined;
+          r.inStock = sizes.some((s) => s.availability !== "out_of_stock");
+        }
+      });
+    } else {
+      console.warn(`${brand}/TR: listing pages unreadable; feed prices stand`);
+    }
+  }
+  const records = [...byId.values()].filter((r) => r.listPrice != null).slice(0, CAP);
 
   // Full per-size stock for a rotating shuffled subset (the feed only lists sizes in stock).
-  const pick = [...records];
+  const pick = records.filter((r) => !pdpDone.has(r));
   for (let j = pick.length - 1; j > 0; j--) {
     const k = Math.floor(Math.random() * (j + 1));
     [pick[j], pick[k]] = [pick[k], pick[j]];
