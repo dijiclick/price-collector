@@ -17,6 +17,11 @@
  *
  * Sale categories are shared by all locales: `sale_NL_959` women, `sale_NL_967`
  * men (kids skipped).
+ *
+ * Between sales (BE, 2026-12-24: Belgium's pre-sale weeks — the Sale grid still
+ * lists 48 tiles a page but none carries a strike) the adapter walks the full
+ * catalogue grids `959` / `967` instead and tracks them at full price (no
+ * "was"), as COS, Gullfunn and C&A BE do, rather than failing every run.
  */
 import { cleanGallery, type ProductRecord } from "../types";
 import { getText } from "../http";
@@ -37,6 +42,11 @@ export const AMERICATODAY_TREES: { cgid: string; gender: "kadin" | "erkek"; page
   { cgid: "sale_NL_959", gender: "kadin", pages: 22 },
   { cgid: "sale_NL_967", gender: "erkek", pages: 10 },
 ];
+/** The full catalogue, read when the Sale grid holds no markdown. */
+export const AMERICATODAY_FULL_TREES: { cgid: string; gender: "kadin" | "erkek"; pages: number }[] = [
+  { cgid: "959", gender: "kadin", pages: 16 },
+  { cgid: "967", gender: "erkek", pages: 16 },
+];
 const PER_PAGE = 48;
 const CAP = 1500;
 const PAUSE_MS = Number(process.env.AMERICATODAY_PAUSE_MS ?? 400);
@@ -50,6 +60,7 @@ export interface AtTile {
   path: string;
   name: string;
   price: number;
+  /** 0 when the tile strikes nothing (full price). */
   was: number;
   inStock: boolean;
   images: string[];
@@ -57,8 +68,8 @@ export interface AtTile {
 
 const cents = (s: string | undefined): number => Math.round(parseFloat(s ?? "") * 100);
 
-/** Every reduced tile of one grid page. Pure. */
-export function parseTiles(html: string): AtTile[] {
+/** Every reduced tile of one grid page (with `fullPrice`, unreduced tiles too, `was` 0). Pure. */
+export function parseTiles(html: string, fullPrice = false): AtTile[] {
   const starts = [...html.matchAll(/<div class="product" data-pid="/g)].map((m) => m.index!);
   const out: AtTile[] = [];
   for (let i = 0; i < starts.length; i++) {
@@ -68,7 +79,8 @@ export function parseTiles(html: string): AtTile[] {
     const name = seg.match(/<meta itemprop="name" content="([^"]*)"/)?.[1];
     const was = cents(seg.match(/strike-through list[^>]*>\s*<span class="value" content="([\d.]+)"/)?.[1]);
     const price = cents(seg.match(/<span class="sales[^"]*">\s*<span class="value" content="([\d.]+)"/)?.[1]);
-    if (!pid || !path || !name || !(price > 0) || !(was > price)) continue;
+    if (!pid || !path || !name || !(price > 0)) continue;
+    if (!(was > price) && !fullPrice) continue;
     const images = [...seg.matchAll(/(?:src|data-lazy)="(https:\/\/www\.america-today\.com\/dw\/image\/[^"]+)"/g)]
       .map((m) => decode(m[1]))
       .filter((u) => !/_c\.jpg/.test(u)); // `_c` = the colour swatch
@@ -77,7 +89,7 @@ export function parseTiles(html: string): AtTile[] {
       path: decode(path),
       name: decode(name),
       price,
-      was,
+      was: was > price ? was : 0,
       inStock: !/itemprop="availability" content="[^"]*OutOfStock/i.test(seg),
       images,
     });
@@ -121,7 +133,7 @@ export function toRecord(t: AtTile, item: AtItem | undefined, gender: ProductRec
     imageUrl: image,
     images: cleanGallery(t.images, image),
     price: t.price,
-    listPrice: t.was,
+    listPrice: t.was > t.price ? t.was : null,
     currency: "EUR",
     inStock: t.inStock,
     category: item?.item_category3 || item?.item_category2 || null,
@@ -141,34 +153,45 @@ export async function listAmericaToday(
 ): Promise<ProductRecord[]> {
   const mk = AMERICATODAY_MARKETS[country];
   if (!mk) return [];
-  const byId = new Map<string, ProductRecord>();
   let calls = 0;
-  for (const tree of AMERICATODAY_TREES) {
-    for (let page = 0; page < tree.pages; page++) {
-      if (calls++) await sleep(PAUSE_MS);
-      let html: string;
-      try {
-        html = await fetchHtml(gridUrl(mk.locale, tree.cgid, page * PER_PAGE));
-      } catch (err) {
-        if (calls === 1) throw err;
-        break;
+  const walk = async (trees: typeof AMERICATODAY_TREES, fullPrice: boolean): Promise<Map<string, ProductRecord>> => {
+    const byId = new Map<string, ProductRecord>();
+    let first = true;
+    for (const tree of trees) {
+      for (let page = 0; page < tree.pages; page++) {
+        if (calls++) await sleep(PAUSE_MS);
+        let html: string;
+        try {
+          html = await fetchHtml(gridUrl(mk.locale, tree.cgid, page * PER_PAGE));
+        } catch (err) {
+          if (first) throw err;
+          break;
+        }
+        const tiles = parseTiles(html, fullPrice);
+        if (first && tiles.length === 0) {
+          // A Sale grid that still lists tiles but strikes none = between sales.
+          if (!fullPrice && /<div class="product" data-pid="/.test(html)) return byId;
+          throw new Error(`americatoday: no ${fullPrice ? "" : "reduced "}tiles on the first ${fullPrice ? "catalogue" : "sale"} page (markup changed?)`);
+        }
+        first = false;
+        const items = parseItems(html);
+        let fresh = 0;
+        for (const t of tiles) {
+          const r = toRecord(t, items.get(t.pid), tree.gender, country);
+          if (byId.has(r.externalId)) continue;
+          byId.set(r.externalId, r);
+          fresh++;
+        }
+        // The grid offers "show more" (a next `start=`) until the last page.
+        if (!fresh || byId.size >= CAP || !new RegExp(`start=${(page + 1) * PER_PAGE}&(?:amp;)?sz=`).test(html)) break;
       }
-      const tiles = parseTiles(html);
-      if (calls === 1 && tiles.length === 0) throw new Error("americatoday: no reduced tiles on the first sale page (markup changed?)");
-      const items = parseItems(html);
-      let fresh = 0;
-      for (const t of tiles) {
-        const r = toRecord(t, items.get(t.pid), tree.gender, country);
-        if (byId.has(r.externalId)) continue;
-        byId.set(r.externalId, r);
-        fresh++;
-      }
-      // The grid offers "show more" (a next `start=`) until the last page.
-      if (!fresh || !new RegExp(`start=${(page + 1) * PER_PAGE}&(?:amp;)?sz=`).test(html)) break;
     }
-  }
+    return byId;
+  };
+  let byId = await walk(AMERICATODAY_TREES, false);
+  if (byId.size === 0) byId = await walk(AMERICATODAY_FULL_TREES, true);
   const all = [...byId.values()];
   const out = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
-  console.log(`americatoday/${country}: ${calls} pages, ${all.length} reduced, kept ${out.length}`);
+  console.log(`americatoday/${country}: ${calls} pages, ${all.length} rows, kept ${out.length}`);
   return out;
 }

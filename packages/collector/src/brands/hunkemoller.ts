@@ -29,7 +29,10 @@ import type { CountryCode } from "../../../../lib/countries";
 const API = "https://6lnpx80u.api.commercecloud.salesforce.com";
 const ORG = "f_ecom_bchl_prd";
 const PAGE = 100; // 200 with images times out (504) on this instance
-const MAX_PAGES = 8;
+// 2026-12-24: the winter sale outgrew 8 pages (NL Sale 965 hits, FR Outlet 801)
+// and the old hard stop threw, failing all 11 markets for 9 runs. Enough pages
+// to reach CAP from one category; past that, keep what was read.
+const MAX_PAGES = 16;
 const CAP = 1500;
 const PAUSE_MS = Number(process.env.HUNKEMOLLER_PAUSE_MS ?? 500);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -160,6 +163,11 @@ async function guestToken(m: Market, country: CountryCode): Promise<string> {
   return t.access_token as string;
 }
 
+/** Another page after `page` (0-based)? Never throws: a sale bigger than MAX_PAGES is cut, not failed. */
+export function hunkemollerHasMore(page: number, hits: number, total: unknown): boolean {
+  return hits > 0 && (page + 1) * PAGE < Number(total ?? 0) && page + 1 < MAX_PAGES;
+}
+
 export function hunkemollerSearchUrl(m: Market, cgid: string, offset: number): string {
   const q = new URLSearchParams({
     siteId: m.site,
@@ -188,8 +196,7 @@ export async function listHunkemoller(country: CountryCode): Promise<ProductReco
   if (!cgids.length) throw new Error(`hunkemoller ${country}: no Sale/Outlet category in the tree`);
   const byId = new Map<string, ProductRecord>();
   for (const cgid of cgids) {
-    for (let page = 0; ; page++) {
-      if (page >= MAX_PAGES) throw new Error(`hunkemoller ${country}: cgid ${cgid} has more than ${MAX_PAGES} pages`);
+    for (let page = 0; page < MAX_PAGES && byId.size < CAP; page++) {
       await sleep(PAUSE_MS);
       const j = await getJson<any>(hunkemollerSearchUrl(m, cgid, page * PAGE), { country, headers, retries: 3 });
       const hits: any[] = Array.isArray(j?.hits) ? j.hits : [];
@@ -197,7 +204,7 @@ export async function listHunkemoller(country: CountryCode): Promise<ProductReco
         const r = mapHunkemollerHit(h, country);
         if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
       }
-      if (!hits.length || (page + 1) * PAGE >= Number(j?.total ?? 0)) break;
+      if (!hunkemollerHasMore(page, hits.length, j?.total)) break;
     }
   }
   if (!byId.size) throw new Error(`hunkemoller ${country}: 0 marked-down hits`);

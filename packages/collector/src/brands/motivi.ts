@@ -32,9 +32,11 @@ export const SALE_CGIDS = ["mid-season-sale"];
  */
 export const FULL_CGIDS = ["abbigliamento-donna"];
 const PAGE = 48;
-const MAX_PAGES = 20;
+// 2026-12-24: the catalogue reached 962 tiles (21 pages) and the old 20-page
+// hard stop threw. Enough pages to reach CAP; past that, keep what was read.
+const MAX_PAGES = 32;
 const CAP = 1500;
-const PAUSE_MS = 1200;
+const pauseMs = (): number => Number(process.env.MOTIVI_PAUSE_MS ?? 1200);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const decode = (s: string): string =>
@@ -85,7 +87,11 @@ export function mapMotiviTile(tile: string, country: CountryCode = "IT", keepFul
 export const gridUrl = (cgid: string, start: number): string => `${GRID}?cgid=${cgid}&start=${start}&sz=${PAGE}`;
 
 /** Register as `listMotivi(country)`. IT only. */
-export async function listMotivi(country: CountryCode): Promise<ProductRecord[]> {
+export async function listMotivi(
+  country: CountryCode,
+  fetchHtml: (u: string) => Promise<string> = (u) =>
+    getText(u, { country, timeoutMs: 60_000, headers: { "X-Requested-With": "XMLHttpRequest", "Accept-Language": "it-IT,it;q=0.9" } }),
+): Promise<ProductRecord[]> {
   if (country !== "IT") return [];
   const byId = new Map<string, ProductRecord>();
   let requests = 0;
@@ -94,24 +100,20 @@ export async function listMotivi(country: CountryCode): Promise<ProductRecord[]>
     for (const cgid of keepFull ? FULL_CGIDS : SALE_CGIDS) {
       let done = false;
       for (let page = 0; page < MAX_PAGES; page++) {
-        if (requests++ > 0) await sleep(PAUSE_MS);
-        const html = await getText(gridUrl(cgid, page * PAGE), {
-          country,
-          timeoutMs: 60_000,
-          headers: { "X-Requested-With": "XMLHttpRequest", "Accept-Language": "it-IT,it;q=0.9" },
-        });
+        if (requests++ > 0) await sleep(pauseMs());
+        const html = await fetchHtml(gridUrl(cgid, page * PAGE));
         const tiles = splitTiles(html);
         for (const t of tiles) {
           const r = mapMotiviTile(t, country, keepFull);
           if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
         }
         // A full page with no "more" button, or a short page, is the end.
-        if (tiles.length < PAGE || !hasMore(html)) {
+        if (tiles.length < PAGE || !hasMore(html) || byId.size >= CAP) {
           done = true;
           break;
         }
       }
-      if (!done) throw new Error(`motivi/${country}: ${cgid} still had pages after ${MAX_PAGES}`);
+      if (!done && !byId.size) throw new Error(`motivi/${country}: ${cgid} still had pages after ${MAX_PAGES}`);
     }
   }
   return [...byId.values()].slice(0, CAP);

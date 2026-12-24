@@ -21,6 +21,12 @@
  *   products on 2026-10-21 — a strike price on the PDP, not the whole
  *   catalogue), so the walk stops once the in-stock cap is filled.
  *
+ * Between sales (Benetton/Sisley IT, 2026-12-24: 0 and 1 reduced products of
+ * the first 750, after a run at 0 rows while ~340 old sale rows stayed live at
+ * half the shop's price) the in-stock catalogue is tracked at full price (no
+ * "was"), as COS/Gullfunn and the generic Shopify adapter do: deals first,
+ * topped up to the cap whenever fewer than MIN_SALE_ROWS are reduced.
+ *
  * Every page that fails throws (a short list would be swept as sold out), and
  * so does running out of the page budget before the catalogue ends.
  */
@@ -53,6 +59,8 @@ export const ITALY_SHOPS: Record<string, ItalyShop> = {
 };
 
 const CAP = 1500;
+/** Fewer reduced rows than this and the shop is between sales (see above). */
+export const MIN_SALE_ROWS = 30;
 const MAX_PAGES = Number(process.env.ITALY_SHOPIFY_MAX_PAGES ?? 45);
 const PAUSE_MS = 800;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -131,14 +139,19 @@ function italianSizes(p: any, variants: any[]): SizeVariant[] {
  * bag at −30%) is priced from its REDUCED variants only — the price and the
  * strike price then belong to the same variant, never a mix.
  */
-export function mapItalyShopify(shop: ItalyShop, country: CountryCode, p: any): ProductRecord | null {
+export function mapItalyShopify(shop: ItalyShop, country: CountryCode, p: any, keepFull = false): ProductRecord | null {
   const store: ShopifyStore = { brand: shop.brand, sites: { [country]: shop.linkSite }, defaultGender: shop.defaultGender ?? null };
   const all: any[] = Array.isArray(p?.variants) ? p.variants : [];
   const reduced = all.filter(isReduced);
-  if (!reduced.length) return null;
-  const subset = reduced.length === all.length ? p : { ...p, variants: reduced };
+  if (!reduced.length && !keepFull) return null;
+  const subset = !reduced.length || reduced.length === all.length ? p : { ...p, variants: reduced };
   const r = mapShopify(store, country, shop.linkSite, subset);
-  if (!r || r.listPrice == null || r.listPrice <= r.price) return null;
+  if (!r) return null;
+  if (!reduced.length) {
+    // Full price (`keepFull`): in stock only, and never a "was".
+    if (!r.inStock) return null;
+    r.listPrice = null;
+  } else if (r.listPrice == null || r.listPrice <= r.price) return null;
   let sizes: SizeVariant[] = r.variants?.sizes ?? [];
   if (!sizes.length) {
     const it = italianSizes(p, subset.variants);
@@ -181,6 +194,7 @@ export async function listItalyShopify(brand: string, country: CountryCode): Pro
   const shop = ITALY_SHOPS[brand];
   if (!shop || country !== "IT") return [];
   const byId = new Map<string, ProductRecord>();
+  const full = new Map<string, ProductRecord>();
   let inStock = 0;
   let finished = false;
   for (let n = 1; n <= MAX_PAGES; n++) {
@@ -191,7 +205,11 @@ export async function listItalyShopify(brand: string, country: CountryCode): Pro
       break;
     }
     for (const p of rows) {
-      const r = mapItalyShopify(shop, country, p);
+      const r = mapItalyShopify(shop, country, p, full.size < CAP);
+      if (r && r.listPrice == null) {
+        if (!full.has(r.externalId)) full.set(r.externalId, r);
+        continue;
+      }
       if (!r || byId.has(r.externalId)) continue;
       byId.set(r.externalId, r);
       if (r.inStock) inStock++;
@@ -203,5 +221,8 @@ export async function listItalyShopify(brand: string, country: CountryCode): Pro
   }
   if (!finished) throw new Error(`${brand}/${country}: page budget (${MAX_PAGES}) ran out before the catalogue ended`);
   const all = [...byId.values()];
-  return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  const deals = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+  if (deals.length >= MIN_SALE_ROWS) return deals;
+  // Between sales: deals first, then the in-stock catalogue at full price.
+  return [...deals, ...[...full.values()].filter((r) => !byId.has(r.externalId))].slice(0, CAP);
 }
