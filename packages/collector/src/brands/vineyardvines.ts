@@ -42,7 +42,8 @@ export function markedPercent(hit: any): number {
   let best = 0;
   for (const p of Array.isArray(hit?.c_productPromotions) ? hit.c_productPromotions : []) {
     if (p?.hidePriceCalculation !== true || p?.promoMessageDetail !== "Percentage") continue;
-    const m = String(p?.promotionId ?? "").match(/(?:^|-)(\d{1,2})-percent-off\b/i);
+    // "w-11-10-2026-30-percent-off" (2026-11), "w-12-24-30-percent-woas-nfp-2026" (2026-12-24).
+    const m = String(p?.promotionId ?? "").match(/(?:^|-)(\d{1,2})-percent(?:-|$)/i);
     const n = m ? Number(m[1]) : 0;
     if (n > 0 && n < 90) best = Math.max(best, n);
   }

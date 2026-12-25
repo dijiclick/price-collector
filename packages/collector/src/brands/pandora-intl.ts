@@ -110,8 +110,10 @@ async function token(m: PandoraMarket, country: CountryCode): Promise<string> {
  * promotion instead ("11.2026 BLACK FRIDAY FE", every hit in US and CA, per-item
  * figures like 98 → 68), and the last-chance pricebook id is gone. Seasonal events
  * count too; they are still read only inside the sale category.
+ * From 2026-12 the cut is the end-of-season sale, id "12.2026 EOSS" (US carries
+ * a trailing zero-width space), every hit in US and CA (98 → 68, CA$105 → 63).
  */
-const CLEARANCE = /last[\s_-]*chance|black[\s_-]*friday|cyber[\s_-]*(monday|week)/i;
+const CLEARANCE = /last[\s_-]*chance|black[\s_-]*friday|cyber[\s_-]*(monday|week)|\beoss\b|end[\s_-]*of[\s_-]*season|clearance|boxing[\s_-]*(day|week)/i;
 const NOT_A_MARKDOWN = /gift|set\b|bundle|bab|buy|bonus|free/i;
 
 /**
