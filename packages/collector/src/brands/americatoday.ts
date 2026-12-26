@@ -21,7 +21,8 @@
  * Between sales (BE, 2026-12-24: Belgium's pre-sale weeks — the Sale grid still
  * lists 48 tiles a page but none carries a strike) the adapter walks the full
  * catalogue grids `959` / `967` instead and tracks them at full price (no
- * "was"), as COS, Gullfunn and C&A BE do, rather than failing every run.
+ * "was"), as COS, Gullfunn and C&A BE do, rather than failing every run. The
+ * same top-up runs when the Sale grids strike fewer than 30 tiles (2026-12-26).
  */
 import { cleanGallery, type ProductRecord } from "../types";
 import { getText } from "../http";
@@ -48,6 +49,8 @@ export const AMERICATODAY_FULL_TREES: { cgid: string; gender: "kadin" | "erkek";
   { cgid: "967", gender: "erkek", pages: 16 },
 ];
 const PER_PAGE = 48;
+/** Fewer reduced rows than this on the Sale grids = between sales: add the catalogue. */
+export const AMERICATODAY_MIN_SALE = 30;
 const CAP = 1500;
 const PAUSE_MS = Number(process.env.AMERICATODAY_PAUSE_MS ?? 400);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -189,7 +192,18 @@ export async function listAmericaToday(
     return byId;
   };
   let byId = await walk(AMERICATODAY_TREES, false);
-  if (byId.size === 0) byId = await walk(AMERICATODAY_FULL_TREES, true);
+  if (byId.size < AMERICATODAY_MIN_SALE) {
+    // A Sale grid striking a handful of tiles (BE 2026-12-25: 11) is still the
+    // pre-sale weeks: keep those first and top up from the catalogue, or 750
+    // tracked rows go dark for 11 (3 runs flagged 'drop').
+    // A top-up that fails keeps the sale rows; with none it is the run's error.
+    const full = await walk(AMERICATODAY_FULL_TREES, true).catch((err) => {
+      if (!byId.size) throw err;
+      console.warn(`americatoday/${country}: catalogue top-up failed, keeping ${byId.size} sale rows: ${String(err).slice(0, 160)}`);
+      return new Map<string, ProductRecord>();
+    });
+    for (const [k, r] of full) if (!byId.has(k)) byId.set(k, r);
+  }
   const all = [...byId.values()];
   const out = [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
   console.log(`americatoday/${country}: ${calls} pages, ${all.length} rows, kept ${out.length}`);

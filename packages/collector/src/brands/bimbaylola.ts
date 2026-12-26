@@ -28,7 +28,7 @@ const MARKETS: Partial<Record<CountryCode, string>> = { ES: "/es_es", PT: "/pt_p
  * "…-saldos(-3)" / "malas-sale"; France only runs the legal "soldes" periods
  * (nothing linked on 2026-10-21, so FR returns [] until a soldes shelf appears).
  */
-const SALE_WORD: Partial<Record<CountryCode, RegExp>> = { PT: /saldos|-sale$|black-friday/, FR: /soldes|black-friday/ };
+const SALE_WORD: Partial<Record<CountryCode, RegExp>> = { PT: /saldos|-sale$|black-friday|promocoes/, FR: /soldes|black-friday/ };
 /**
  * Black Friday (2026-11-20): the rebajas/saldos shelves are gone from every
  * market's menu and "/xx_xx/top-black-friday" took their place — struck
@@ -64,10 +64,18 @@ export function bylSaleListings(home: string, prefix: string, sale: RegExp = /re
   return [...out].sort();
 }
 
-/** The sale shelves plus, during Black Friday, the department pages the menu links. Pure. */
+/**
+ * A curated shelf standing in for the whole sale. 2026-12-26: the winter sale
+ * menu links only "/es_es/rebajas-top-productos" (237 rows) and
+ * "/pt_pt/promocoes-top-products" (PT ran at 0, ES fell from ~1,100 to 237)
+ * while 39-48 of every department's first 48 tiles are struck.
+ */
+const CURATED = /black-friday|top-produc/;
+
+/** The sale shelves plus, while a curated shelf (Black Friday, "top products") is linked, the department pages the menu links. Pure. */
 export function bylListings(home: string, prefix: string, sale: RegExp, departments: string[] = []): string[] {
   const shelves = bylSaleListings(home, prefix, sale);
-  if (!shelves.some((p) => /black-friday/.test(p))) return shelves;
+  if (!shelves.some((p) => CURATED.test(p))) return shelves;
   const linked = new Set(bylSaleListings(home, prefix, /./));
   return [...shelves, ...departments.map((d) => `${prefix}/${d}`).filter((p) => linked.has(p))];
 }
@@ -80,6 +88,7 @@ export function shelfOf(path: string): string | null {
     .replace(/^rebajas-?/, "")
     .replace(/-?(?:saldos|soldes)(-\d+)?$|-sale$/, "")
     .replace(/^(?:top-)?black-friday$/, "")
+    .replace(/^(?:promocoes-)?top-produc\w*$/, "")
     .replace(/-/g, " ")
     .trim();
   return s && s !== "top productos" ? s : null;

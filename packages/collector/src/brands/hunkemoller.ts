@@ -35,6 +35,11 @@ const PAGE = 100; // 200 with images times out (504) on this instance
 const MAX_PAGES = 16;
 const CAP = 1500;
 const PAUSE_MS = Number(process.env.HUNKEMOLLER_PAUSE_MS ?? 500);
+// 2026-12-26: a 100-hit page with images takes ~10 s on this instance, so ES's
+// 15-page winter sale needed 160 s from a quiet box and crossed the collector's
+// 300 s brand timeout on runners (4 runs timed out, 0 rows). Stop paging once
+// this budget is spent and keep what was read.
+export const HUNKEMOLLER_TIME_BUDGET_MS = Number(process.env.HUNKEMOLLER_TIME_BUDGET_MS ?? 200_000);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Market { origin: string; site: string; locale: string; currency?: string }
@@ -164,8 +169,8 @@ async function guestToken(m: Market, country: CountryCode): Promise<string> {
 }
 
 /** Another page after `page` (0-based)? Never throws: a sale bigger than MAX_PAGES is cut, not failed. */
-export function hunkemollerHasMore(page: number, hits: number, total: unknown): boolean {
-  return hits > 0 && (page + 1) * PAGE < Number(total ?? 0) && page + 1 < MAX_PAGES;
+export function hunkemollerHasMore(page: number, hits: number, total: unknown, elapsedMs = 0): boolean {
+  return hits > 0 && (page + 1) * PAGE < Number(total ?? 0) && page + 1 < MAX_PAGES && elapsedMs < HUNKEMOLLER_TIME_BUDGET_MS;
 }
 
 export function hunkemollerSearchUrl(m: Market, cgid: string, offset: number): string {
@@ -195,16 +200,27 @@ export async function listHunkemoller(country: CountryCode): Promise<ProductReco
   const cgids: string[] = (tree?.categories ?? []).filter((c: any) => SALE_NAME.test(String(c?.name ?? "").trim())).map((c: any) => String(c.id));
   if (!cgids.length) throw new Error(`hunkemoller ${country}: no Sale/Outlet category in the tree`);
   const byId = new Map<string, ProductRecord>();
-  for (const cgid of cgids) {
+  const t0 = Date.now();
+  outer: for (const cgid of cgids) {
+    if (byId.size && Date.now() - t0 >= HUNKEMOLLER_TIME_BUDGET_MS) break;
     for (let page = 0; page < MAX_PAGES && byId.size < CAP; page++) {
       await sleep(PAUSE_MS);
-      const j = await getJson<any>(hunkemollerSearchUrl(m, cgid, page * PAGE), { country, headers, retries: 3 });
+      let j: any;
+      try {
+        j = await getJson<any>(hunkemollerSearchUrl(m, cgid, page * PAGE), { country, headers, retries: 3 });
+      } catch (e) {
+        // DE 2026-12-26: a 504 at offset 500 threw away five good pages. A
+        // later page failing keeps what was read; nothing read yet still fails.
+        if (!byId.size) throw e;
+        console.warn(`hunkemoller ${country}: ${cgid} page ${page} failed, keeping ${byId.size} rows: ${String(e).slice(0, 160)}`);
+        break outer;
+      }
       const hits: any[] = Array.isArray(j?.hits) ? j.hits : [];
       for (const h of hits) {
         const r = mapHunkemollerHit(h, country);
         if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
       }
-      if (!hunkemollerHasMore(page, hits.length, j?.total)) break;
+      if (!hunkemollerHasMore(page, hits.length, j?.total, Date.now() - t0)) break;
     }
   }
   if (!byId.size) throw new Error(`hunkemoller ${country}: 0 marked-down hits`);
