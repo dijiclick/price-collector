@@ -33,7 +33,9 @@ export const STOREFRONT_DTCB: StorefrontStore[] = [
   { brand: "everlane", host: "www.everlane.com", collection: "all-sale-clothing", sites: { US: "https://www.everlane.com", CA: "https://www.everlane.com" } },
   // Women's activewear; men's rows carry a men tag.
   { brand: "beyondyoga", host: "beyondyoga.com", collection: "sale-view-all", sites: { US: "https://beyondyoga.com", CA: "https://beyondyoga.com" }, defaultGender: "kadin" },
-  { brand: "alexandani", host: "www.alexandani.com", collection: "all-sale", sites: { US: "https://www.alexandani.com", CA: "https://www.alexandani.com" }, defaultGender: "kadin" },
+  // 2026-12-27: the menu links `warehouse-sale` (585 reduced styles, every one of
+  // all-sale's 541 plus 44 more) as the sale; all-sale stays first.
+  { brand: "alexandani", host: "www.alexandani.com", collection: "all-sale", extraCollections: ["warehouse-sale"], sites: { US: "https://www.alexandani.com", CA: "https://www.alexandani.com" }, defaultGender: "kadin" },
   { brand: "faherty", host: "www.fahertybrand.com", collection: "sale", sites: { US: "https://fahertybrand.com", CA: "https://fahertybrand.com" } },
   // US only: the CA market's `ca-sale` collection carries no compare-at price in CAD (0 rows).
   // Between sales (2026-11-06: `sale` empty) the full-price catalogue.

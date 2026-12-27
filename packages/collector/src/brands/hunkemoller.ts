@@ -168,11 +168,6 @@ async function guestToken(m: Market, country: CountryCode): Promise<string> {
   return t.access_token as string;
 }
 
-/** Another page after `page` (0-based)? Never throws: a sale bigger than MAX_PAGES is cut, not failed. */
-export function hunkemollerHasMore(page: number, hits: number, total: unknown, elapsedMs = 0): boolean {
-  return hits > 0 && (page + 1) * PAGE < Number(total ?? 0) && page + 1 < MAX_PAGES && elapsedMs < HUNKEMOLLER_TIME_BUDGET_MS;
-}
-
 export function hunkemollerSearchUrl(m: Market, cgid: string, offset: number): string {
   const q = new URLSearchParams({
     siteId: m.site,
@@ -185,6 +180,70 @@ export function hunkemollerSearchUrl(m: Market, cgid: string, offset: number): s
     perPricebook: "true",
   });
   return `${API}/search/shopper-search/v1/organizations/${ORG}/product-search?${q}`;
+}
+
+// 2026-12-27: one page at a time read 597 of NL's 1,341 sale rows and 300 of
+// NO's inside the 200 s budget on runners (the same walk takes ~150 s from a
+// quiet box), and DK/GB still crossed the 300 s brand timeout. Once page 0
+// gives the total, the remaining pages are fetched this many at a time.
+export const HUNKEMOLLER_CONCURRENCY = Number(process.env.HUNKEMOLLER_CONCURRENCY ?? 3);
+
+/** Page indexes after page 0 for a category of `total` hits, in batches of `size`. Pure. */
+export function hunkemollerBatches(total: unknown, size = HUNKEMOLLER_CONCURRENCY): number[][] {
+  const pages = Math.min(MAX_PAGES, Math.ceil(Number(total ?? 0) / PAGE));
+  const out: number[][] = [];
+  for (let p = 1; p < pages; p += size) out.push(Array.from({ length: Math.min(size, pages - p) }, (_, i) => p + i));
+  return out;
+}
+
+/**
+ * Walk one category into `byId`: page 0, then the rest in parallel batches.
+ * Returns false when the walk had to stop (a failed page after rows were read,
+ * or the time budget), so the caller reads no further category. A failure with
+ * nothing read yet throws.
+ */
+export async function walkHunkemollerCategory(
+  fetchPage: (offset: number) => Promise<any>,
+  country: CountryCode,
+  byId: Map<string, ProductRecord>,
+  t0: number,
+  label: string,
+): Promise<boolean> {
+  const take = (j: any): number => {
+    const hits: any[] = Array.isArray(j?.hits) ? j.hits : [];
+    for (const h of hits) {
+      const r = mapHunkemollerHit(h, country);
+      if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
+    }
+    return hits.length;
+  };
+  const fail = (e: unknown, page: number): false => {
+    // DE 2026-12-26: a 504 at offset 500 threw away five good pages. A later
+    // page failing keeps what was read; nothing read yet still fails.
+    if (!byId.size) throw e;
+    console.warn(`hunkemoller ${label} page ${page} failed, keeping ${byId.size} rows: ${String(e).slice(0, 160)}`);
+    return false;
+  };
+  await sleep(PAUSE_MS);
+  let first: any;
+  try {
+    first = await fetchPage(0);
+  } catch (e) {
+    return fail(e, 0);
+  }
+  if (!take(first)) return true;
+  for (const batch of hunkemollerBatches(first?.total)) {
+    if (byId.size >= CAP) return true;
+    if (Date.now() - t0 >= HUNKEMOLLER_TIME_BUDGET_MS) return false;
+    await sleep(PAUSE_MS);
+    const res = await Promise.allSettled(batch.map((page) => fetchPage(page * PAGE)));
+    for (let i = 0; i < res.length; i++) {
+      const r = res[i];
+      if (r.status === "rejected") return fail(r.reason, batch[i]);
+      if (!take(r.value)) return true;
+    }
+  }
+  return true;
 }
 
 /** Register as `listHunkemoller(country)`. NL BE DE AT FR ES CH SE NO DK. */
@@ -201,27 +260,16 @@ export async function listHunkemoller(country: CountryCode): Promise<ProductReco
   if (!cgids.length) throw new Error(`hunkemoller ${country}: no Sale/Outlet category in the tree`);
   const byId = new Map<string, ProductRecord>();
   const t0 = Date.now();
-  outer: for (const cgid of cgids) {
+  for (const cgid of cgids) {
     if (byId.size && Date.now() - t0 >= HUNKEMOLLER_TIME_BUDGET_MS) break;
-    for (let page = 0; page < MAX_PAGES && byId.size < CAP; page++) {
-      await sleep(PAUSE_MS);
-      let j: any;
-      try {
-        j = await getJson<any>(hunkemollerSearchUrl(m, cgid, page * PAGE), { country, headers, retries: 3 });
-      } catch (e) {
-        // DE 2026-12-26: a 504 at offset 500 threw away five good pages. A
-        // later page failing keeps what was read; nothing read yet still fails.
-        if (!byId.size) throw e;
-        console.warn(`hunkemoller ${country}: ${cgid} page ${page} failed, keeping ${byId.size} rows: ${String(e).slice(0, 160)}`);
-        break outer;
-      }
-      const hits: any[] = Array.isArray(j?.hits) ? j.hits : [];
-      for (const h of hits) {
-        const r = mapHunkemollerHit(h, country);
-        if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
-      }
-      if (!hunkemollerHasMore(page, hits.length, j?.total, Date.now() - t0)) break;
-    }
+    const ok = await walkHunkemollerCategory(
+      (offset) => getJson<any>(hunkemollerSearchUrl(m, cgid, offset), { country, headers, retries: 3 }),
+      country,
+      byId,
+      t0,
+      `${country} ${cgid}`,
+    );
+    if (!ok) break;
   }
   if (!byId.size) throw new Error(`hunkemoller ${country}: 0 marked-down hits`);
   return [...byId.values()].slice(0, CAP);
