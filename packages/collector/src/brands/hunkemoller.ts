@@ -40,7 +40,25 @@ const PAUSE_MS = Number(process.env.HUNKEMOLLER_PAUSE_MS ?? 500);
 // 300 s brand timeout on runners (4 runs timed out, 0 rows). Stop paging once
 // this budget is spent and keep what was read.
 export const HUNKEMOLLER_TIME_BUDGET_MS = Number(process.env.HUNKEMOLLER_TIME_BUDGET_MS ?? 200_000);
+// 2026-12-28: the budget above was only checked BETWEEN batches, so one slow
+// batch (pages took 8-14 s, a 504 retried 3 times, no per-request timeout)
+// still carried NL/FR/SE past the 300 s brand timeout and every row read was
+// lost. Every page now races this hard deadline (from the walk's start) and a
+// page that loses it counts as a failed page: the rows already read are kept.
+export const HUNKEMOLLER_DEADLINE_MS = Number(process.env.HUNKEMOLLER_DEADLINE_MS ?? 250_000);
+const REQUEST_TIMEOUT_MS = 45_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** `p`, or a rejection once `deadline` (epoch ms) passes. Pure apart from the timer. */
+export function beforeDeadline<T>(p: Promise<T>, deadline: number): Promise<T> {
+  const left = deadline - Date.now();
+  if (left <= 0) return Promise.reject(new Error("hunkemoller: past the time deadline"));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("hunkemoller: past the time deadline")), left);
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
 
 interface Market { origin: string; site: string; locale: string; currency?: string }
 
@@ -224,10 +242,12 @@ export async function walkHunkemollerCategory(
     console.warn(`hunkemoller ${label} page ${page} failed, keeping ${byId.size} rows: ${String(e).slice(0, 160)}`);
     return false;
   };
+  const deadline = t0 + HUNKEMOLLER_DEADLINE_MS;
+  const fetchBy = (offset: number) => beforeDeadline(fetchPage(offset), deadline);
   await sleep(PAUSE_MS);
   let first: any;
   try {
-    first = await fetchPage(0);
+    first = await fetchBy(0);
   } catch (e) {
     return fail(e, 0);
   }
@@ -236,7 +256,7 @@ export async function walkHunkemollerCategory(
     if (byId.size >= CAP) return true;
     if (Date.now() - t0 >= HUNKEMOLLER_TIME_BUDGET_MS) return false;
     await sleep(PAUSE_MS);
-    const res = await Promise.allSettled(batch.map((page) => fetchPage(page * PAGE)));
+    const res = await Promise.allSettled(batch.map((page) => fetchBy(page * PAGE)));
     for (let i = 0; i < res.length; i++) {
       const r = res[i];
       if (r.status === "rejected") return fail(r.reason, batch[i]);
@@ -263,7 +283,7 @@ export async function listHunkemoller(country: CountryCode): Promise<ProductReco
   for (const cgid of cgids) {
     if (byId.size && Date.now() - t0 >= HUNKEMOLLER_TIME_BUDGET_MS) break;
     const ok = await walkHunkemollerCategory(
-      (offset) => getJson<any>(hunkemollerSearchUrl(m, cgid, offset), { country, headers, retries: 3 }),
+      (offset) => getJson<any>(hunkemollerSearchUrl(m, cgid, offset), { country, headers, retries: 3, timeoutMs: REQUEST_TIMEOUT_MS }),
       country,
       byId,
       t0,

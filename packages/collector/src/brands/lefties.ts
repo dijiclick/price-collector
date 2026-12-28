@@ -188,13 +188,39 @@ export function mapProduct(
   };
 }
 
-async function sitemapXml(url: string): Promise<string> {
+async function sitemapGz(url: string): Promise<string> {
   if (!url.endsWith(".gz")) return getText(url);
   const res = await fetch(url, { headers: { "User-Agent": UA } });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   const buf = Buffer.from(await res.arrayBuffer());
   // Served as a .gz file, not with Content-Encoding — gunzip it ourselves.
   return buf[0] === 0x1f && buf[1] === 0x8b ? gunzipSync(buf).toString("utf8") : buf.toString("utf8");
+}
+
+/**
+ * A product sitemap, tried as listed, again after a pause, then as its plain
+ * `.xml` twin (same content, published beside every `.xml.gz`). 2026-12-28:
+ * the index got a retry on 11-24 but the map itself did not, and Akamai's
+ * on-and-off 403 for some runner IPs failed ES two runs running (and SA once)
+ * on `sitemap-products-lf-es-0.xml.gz` while PT/FR/IT passed in the same run.
+ */
+export async function sitemapXml(
+  url: string,
+  fetchOne: (u: string) => Promise<string> = sitemapGz,
+  pauseMs = 5_000,
+): Promise<string> {
+  const tries = [url, url];
+  if (url.endsWith(".xml.gz")) tries.push(url.slice(0, -3));
+  let last: unknown;
+  for (let i = 0; i < tries.length; i++) {
+    if (i) await new Promise((r) => setTimeout(r, pauseMs));
+    try {
+      return await fetchOne(tries[i]);
+    } catch (e) {
+      last = e;
+    }
+  }
+  throw last;
 }
 
 /**
