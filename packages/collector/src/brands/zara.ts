@@ -1,5 +1,6 @@
 import { cleanGallery, type ProductRecord, type ProductVariants, type Availability } from "../types";
 import { getJson } from "../http";
+import { walkWithRetry, checkWalk } from "../walk-retry";
 import { currencyFor, type CountryCode } from "../../../../lib/countries";
 
 /**
@@ -276,35 +277,30 @@ export async function listProducts(country: CountryCode = "TR"): Promise<Product
 
   const byId = new Map<string, ProductRecord>();
   // Sequentially the full tree is ~630s against a 240s per-brand timeout, and a
-  // timeout collects nothing at all, so the listing pass is pooled.
+  // timeout collects nothing at all, so the listing pass is pooled. A failed
+  // category gets one retry after a pause; a walk that still lost over a
+  // quarter of its categories throws instead of passing as the catalogue —
+  // the delist sweep would otherwise mark the missing rows sold out
+  // (walk-retry.ts).
   const listingConcurrency = Number(process.env.ZARA_CONCURRENCY ?? 16);
-  let nextCat = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(listingConcurrency, leaves.length) }, async () => {
-      while (nextCat < leaves.length) {
-        const catId = leaves[nextCat++];
-        try {
-          const data = await getJson<any>(`${base}/category/${catId}/products?ajax=true`, { country });
-          for (const group of data.productGroups ?? []) {
-            for (const el of group.elements ?? []) {
-              for (const comp of el.commercialComponents ?? []) {
-                const rec = mapComponent(comp, genderByCat.get(catId) ?? null, country);
-                if (rec) {
-                  // Products repeat across categories; keep a known gender if a
-                  // sectionless duplicate (e.g. TRAVEL) would overwrite it.
-                  const prev = byId.get(rec.externalId);
-                  if (rec.gender == null && prev?.gender != null) rec.gender = prev.gender;
-                  byId.set(rec.externalId, rec);
-                }
-              }
-            }
+  const outcome = await walkWithRetry(leaves, listingConcurrency, async (catId) => {
+    const data = await getJson<any>(`${base}/category/${catId}/products?ajax=true`, { country });
+    for (const group of data.productGroups ?? []) {
+      for (const el of group.elements ?? []) {
+        for (const comp of el.commercialComponents ?? []) {
+          const rec = mapComponent(comp, genderByCat.get(catId) ?? null, country);
+          if (rec) {
+            // Products repeat across categories; keep a known gender if a
+            // sectionless duplicate (e.g. TRAVEL) would overwrite it.
+            const prev = byId.get(rec.externalId);
+            if (rec.gender == null && prev?.gender != null) rec.gender = prev.gender;
+            byId.set(rec.externalId, rec);
           }
-        } catch {
-          // skip a category that fails; keep going
         }
       }
-    }),
-  );
+    }
+  });
+  checkWalk(`zara/${country}`, "categories", outcome, leaves.length);
 
   // Sizes need a per-product call, so we cover a rotating (shuffled) subset each
   // run; captured sizes persist across runs (the upsert keeps prior variants),

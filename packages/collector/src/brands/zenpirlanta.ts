@@ -40,6 +40,17 @@
  * Stock: the API lists only buyable products (`stock` is never 0 in a 4,000-row
  * sample), so every row is in stock. Rings have sizes on the page without
  * per-size stock in the API, so `variants` is null.
+ *
+ * LOCKED SINCE ~2026-12-28. The route now answers every list it was not handed
+ * by a chat turn with 409 "Bu liste için daha fazla ürün gösterilemiyor" (load
+ * more only pages a list the assistant itself produced for `conversationId`),
+ * and the widget fetches an `X-Visitor-Pass` from /api/visitor-pass with a
+ * reCAPTCHA v3 token (403 "Güvenlik doğrulaması başarısız oldu" without one).
+ * Opening conversations means driving the shop's paid LLM, and the pass means
+ * solving reCAPTCHA — neither is a route we take. The website (Cloudflare
+ * challenge, also for facebookexternalhit/Googlebot UAs), sitemaps and the
+ * Insider feed (0 rows) stay closed, so the adapter fails with the reason and
+ * the stored rows are kept.
  */
 import type { ProductRecord } from "../types";
 import { getJson } from "../http";
@@ -112,6 +123,7 @@ export function mapZen(p: any): ProductRecord | null {
 export async function listProducts(country: CountryCode = "TR"): Promise<ProductRecord[]> {
   if (country !== "TR") return [];
   const byId = new Map<string, ProductRecord>();
+  let lastError = "";
   for (let page = 0; ; page++) {
     if (page >= MAX_PAGES) throw new Error(`zenpirlanta: more than ${MAX_PAGES} pages — raise ZENPIRLANTA_MAX_PAGES`);
     if (page > 0) await sleep(PAUSE_MS);
@@ -120,9 +132,15 @@ export async function listProducts(country: CountryCode = "TR"): Promise<Product
       body: zenBody(FILTERS, page * PAGE_SIZE),
       headers: ZEN_HEADERS,
       retries: 2,
-    }).catch(() => null);
+    }).catch((err: unknown) => {
+      lastError = err instanceof Error ? err.message : String(err);
+      return null;
+    });
     if (!Array.isArray(rows)) {
-      if (page === 0) throw new Error("zenpirlanta: assistant product API refused");
+      if (page === 0) {
+        const locked = /HTTP 409\b/.test(lastError) ? " (409: lists now need a chat conversation + reCAPTCHA visitor pass)" : "";
+        throw new Error(`zenpirlanta: assistant product API refused — ${lastError}${locked}`);
+      }
       // A walk cut short is a partial catalogue; failing keeps the delist sweep off it.
       throw new Error(`zenpirlanta: product API failed on page ${page + 1}`);
     }

@@ -1,5 +1,6 @@
 import { cleanGallery, type ProductRecord, type ProductVariants, type SizeVariant, type Availability } from "../types";
 import { getJson } from "../http";
+import { walkWithRetry, checkWalk } from "../walk-retry";
 import { currencyFor, type CountryCode } from "../../../../lib/countries";
 
 /**
@@ -795,58 +796,63 @@ export function makeInditexAdapter(
     // is what makes the full tree affordable — it cut Pull&Bear from 627 API
     // calls to 436 with no change in the product count.
     const requested = new Set<string>();
-    let next = 0;
 
-    await Promise.all(
-      Array.from({ length: Math.min(CATEGORY_CONCURRENCY, leaves.length) }, async () => {
-        while (next < leaves.length) {
-          const cat = leaves[next++];
-          // number[], not string[]: these ids arrive as JSON numbers and every
-          // use below coerces (String(id), join(",")), so the old annotation was
-          // a lie that only survived because packages/ is outside the web
-          // tsconfig. The public collector repo typechecks this file.
-          let ids: number[];
-          try {
-            ids = await categoryProductIds(site, m, cat);
-          } catch {
-            continue; // a dead category shouldn't stop the crawl
-          }
-          const fresh = ids.filter((id) => !requested.has(String(id)));
-          for (const id of fresh) requested.add(String(id));
-          for (let i = 0; i < fresh.length; i += PRODUCTS_ARRAY_CHUNK) {
-            const csv = fresh.slice(i, i + PRODUCTS_ARRAY_CHUNK).join(",");
-            try {
-              const data = await getJson<any>(
-                `${api(site, m, 3)}/productsArray?productIds=${csv}&languageId=${m.languageId}&appId=1`,
-                { country: m.country },
-              );
-              for (const p of data.products ?? []) {
-                const rec = mapProduct(site, m, p, cat.name ?? null, cat.gender ?? null);
-                const prev = byId.get(rec?.externalId ?? "");
-                if (rec && !prev) byId.set(rec.externalId, rec);
-                else if (rec && prev && betterRow(rec, prev)) {
-                  // Another colour bundle of the same garment priced better
-                  // (pickColour normally settles this inside one bundle; this
-                  // covers bundles that disagree). The first category seen
-                  // keeps the row's category — that order is deliberate.
-                  byId.set(rec.externalId, {
-                    ...rec,
-                    category: prev.category,
-                    gender: prev.gender ?? rec.gender,
-                  });
-                }
-                // A sectionless rail (Landing/sale widget) can win the dedupe
-                // race — backfill gender when a sectioned category sees the
-                // same product later in the run.
-                else if (prev && prev.gender == null && cat.gender != null) prev.gender = cat.gender;
-              }
-            } catch {
-              // skip a failing chunk; keep going
-            }
-          }
+    const readChunk = async (csv: string, cat: (typeof leaves)[number]): Promise<void> => {
+      const data = await getJson<any>(
+        `${api(site, m, 3)}/productsArray?productIds=${csv}&languageId=${m.languageId}&appId=1`,
+        { country: m.country },
+      );
+      for (const p of data.products ?? []) {
+        const rec = mapProduct(site, m, p, cat.name ?? null, cat.gender ?? null);
+        const prev = byId.get(rec?.externalId ?? "");
+        if (rec && !prev) byId.set(rec.externalId, rec);
+        else if (rec && prev && betterRow(rec, prev)) {
+          // Another colour bundle of the same garment priced better
+          // (pickColour normally settles this inside one bundle; this
+          // covers bundles that disagree). The first category seen
+          // keeps the row's category — that order is deliberate.
+          byId.set(rec.externalId, {
+            ...rec,
+            category: prev.category,
+            gender: prev.gender ?? rec.gender,
+          });
         }
-      }),
-    );
+        // A sectionless rail (Landing/sale widget) can win the dedupe
+        // race — backfill gender when a sectioned category sees the
+        // same product later in the run.
+        else if (prev && prev.gender == null && cat.gender != null) prev.gender = cat.gender;
+      }
+    };
+
+    // Failed chunks are collected and retried with the failed categories
+    // (walk-retry.ts): a dead category or chunk is still skipped, but a walk
+    // that lost over a quarter of its calls — Akamai refusing the runner
+    // halfway — throws rather than passing a partial catalogue to the sweep.
+    const failedChunks: { csv: string; cat: (typeof leaves)[number] }[] = [];
+    let chunkCount = 0;
+    const outcome = await walkWithRetry(leaves, CATEGORY_CONCURRENCY, async (cat) => {
+      // number[], not string[]: these ids arrive as JSON numbers and every
+      // use below coerces (String(id), join(",")). The public collector repo
+      // typechecks this file.
+      const ids: number[] = await categoryProductIds(site, m, cat);
+      const fresh = ids.filter((id) => !requested.has(String(id)));
+      for (const id of fresh) requested.add(String(id));
+      for (let i = 0; i < fresh.length; i += PRODUCTS_ARRAY_CHUNK) {
+        const csv = fresh.slice(i, i + PRODUCTS_ARRAY_CHUNK).join(",");
+        chunkCount++;
+        try {
+          await readChunk(csv, cat);
+        } catch {
+          failedChunks.push({ csv, cat });
+        }
+      }
+    });
+    const label = `${site.domain}/${country}`;
+    checkWalk(label, "categories", outcome, leaves.length);
+    if (failedChunks.length) {
+      const chunks = await walkWithRetry(failedChunks, 4, (c) => readChunk(c.csv, c.cat));
+      checkWalk(label, "product chunks", { ...chunks, retried: failedChunks.length }, chunkCount);
+    }
     return [...byId.values()];
   };
 }

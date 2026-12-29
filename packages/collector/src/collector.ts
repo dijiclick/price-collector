@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { canResolveLive } from "../../../lib/live-lookup";
 import { DEFAULT_COUNTRY, minPriceFor } from "../../../lib/countries";
 import { refreshFeedCache } from "../../../lib/feed-cache";
@@ -344,6 +345,20 @@ export async function main(adapters: BrandAdapter[]): Promise<void> {
           (r.writeMs != null ? ` write ${(r.writeMs / 1000).toFixed(1)}s]` : r.fetchMs != null ? "]" : ""),
       );
   }
+  // A burst of refusals in one market is the runner's IP on a bot wall's list
+  // (2026-12-29: zara, five Inditex brands, Michael Kors, Zalando, COS,
+  // Weekday and & Other Stories all 403 in one GB job; the run before passed).
+  // Retrying from the same machine meets the same wall, so the brands are
+  // written to REFUSED_OUT and collect-intl.yml re-runs them on a fresh runner.
+  if (process.env.REFUSED_OUT) {
+    const refused = refusedBrands(results);
+    try {
+      writeFileSync(process.env.REFUSED_OUT, refused.join(","));
+      if (refused.length) console.log(`refused burst: ${refused.join(", ")} — listed for a retry on another runner`);
+    } catch (err) {
+      console.warn("refused list not written:", err instanceof Error ? err.message : err);
+    }
+  }
   // Crawler watchdog: record every brand's outcome. Its own failure-tolerant
   // block — the table arrives with db/schema.sql, and a watchdog must never be
   // the reason a run fails.
@@ -462,6 +477,20 @@ export function sweepLooksComplete(
   return recent
     .slice(0, STABLE_RUNS)
     .every((r) => !r.error && r.products > 0 && Math.abs(r.products - count) <= 0.2 * Math.max(r.products, count));
+}
+
+/** How many refused brands in one run count as an IP-wide block (one alone is usually that shop's own wall). */
+export const REFUSED_BURST = Number(process.env.REFUSED_BURST ?? 3);
+
+/**
+ * Brands refused outright (HTTP 403/429, nothing collected) in this run — only
+ * when at least `REFUSED_BURST` of them were, the signature of a blocked IP.
+ */
+export function refusedBrands(results: Pick<BrandResult, "brand" | "error" | "count">[], burst = REFUSED_BURST): string[] {
+  const refused = [...new Set(
+    results.filter((r) => r.error && !r.count && /\bHTTP (403|429)\b/.test(r.error)).map((r) => r.brand),
+  )];
+  return refused.length >= burst ? refused : [];
 }
 
 function failOnBlocked(results: BrandResult[], label: (r: BrandResult) => string): void {
