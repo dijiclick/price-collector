@@ -82,7 +82,7 @@
  *   of spending the rest of the budget (and ~60 more refused requests) on them.
  */
 import { cleanGallery, type ProductRecord, type SizeVariant } from "../types";
-import { getText } from "../http";
+import { getJson, getText } from "../http";
 import { toMinor } from "../normalize";
 import { COUNTRIES, type CountryCode } from "../../../../lib/countries";
 
@@ -172,6 +172,179 @@ export const MK_MARKETS: Partial<Record<CountryCode, Market>> = {
   AU: { host: "https://www.michaelkors.global", api: INTL_POOL[0], site: "mk_anz", locale: "en_AU", mirrors: INTL_POOL.slice(1), outletMixed: false },
   ...EU_MARKETS(),
 };
+
+/**
+ * Dynamic Yield feed for the international stores (2026-12-29).
+ *
+ * From ~2026-12-27 every MK host refused every runner for the sale grid (GB/CH/AU/
+ * DE/FR/IT failed 13 runs in a row, last attempt .es; the Mac and the Hetzner box
+ * got the same Akamai 403 on all seven hosts with the Safari shape). The stores
+ * render their product trays from Dynamic Yield, and DY's public client-side
+ * recommendation endpoint (`rcom.dynamicyield.com/v3/recommend/<section>`, no
+ * key, the call DY's script makes from every shopper's browser — as URBN) sits
+ * outside MK's edge. Section/widget/feed are read from each store's page
+ * (`cdn.dynamicyield.com/api/<section>/api_dynamic.js`) and the `lng` from
+ * `DY.recommendationContext`:
+ *
+ *   8770255 (base feed: mk_uk, GBP) — GB en_GB, DE de_DE, FR fr_FR, IT it_IT
+ *   8787097 (base feed: mk_dk, DKK) — CH en_CH
+ *   8787098 (base feed: mk_gr, EUR) — AU en_AU
+ *
+ * One feed row is one SKU (colour, size); `group_id` is the style id the grid
+ * tiles use as `data-tile-product-id`, so external ids are unchanged. With `lng`
+ * the row's `price` (list), `display_price` (what the store charges), `url`,
+ * `name` and `is_markdown` are that market's. RULE CONDITIONS, however, are
+ * evaluated on the section's BASE feed: a price slice is in GBP/DKK/EUR whatever
+ * the market, and `is_markdown IS TRUE` selects what is marked down in the base
+ * store (CH: 1,572 styles that way, while 334 more are reduced in CH but not in
+ * Denmark). So each market takes two passes and keeps the union: the base
+ * markdowns (exact for GB, which is the base) and the whole catalogue, and a row
+ * counts only when the market's own `is_markdown` is TRUE and `display_price` <
+ * `price`. A call returns ≤ 100 rows; paging excludes the styles already seen
+ * (DY honours ~500 excluded values), so each pass is cut into base-price slices
+ * halved until each holds < 500 styles (GB ≈ 22 + 76 calls, ~16 MB, ~45 s).
+ * Rows whose link is not on the market's own store (a de_DE row falling back to
+ * a michaelkors.co.uk link) are dropped. The grid stays as the fallback.
+ */
+interface DyMarket {
+  section: number;
+  widget: number;
+  feed: number;
+  lng: string;
+  /** A row belongs to this market only if its url starts with this. */
+  prefix: string;
+  /** The market IS the section's base feed: the markdown pass alone is complete. */
+  base?: boolean;
+}
+
+const DY_UK = { section: 8770255, widget: 53351, feed: 13839 };
+export const MK_DY: Partial<Record<CountryCode, DyMarket>> = {
+  GB: { ...DY_UK, lng: "en_GB", prefix: "https://www.michaelkors.co.uk/", base: true },
+  DE: { ...DY_UK, lng: "de_DE", prefix: "https://www.michaelkors.de/" },
+  FR: { ...DY_UK, lng: "fr_FR", prefix: "https://www.michaelkors.fr/" },
+  IT: { ...DY_UK, lng: "it_IT", prefix: "https://www.michaelkors.it/" },
+  CH: { section: 8787097, widget: 312735, feed: 81611, lng: "en_CH", prefix: "https://www.michaelkors.eu/ch/en/" },
+  AU: { section: 8787098, widget: 313474, feed: 81613, lng: "en_AU", prefix: "https://www.michaelkors.global/au/en/" },
+};
+
+const DY_PAGE = 100;
+/** Pages per slice before it is halved (DY stops honouring the exclusion list near 500). */
+const DY_SLICE_PAGES = 5;
+const DY_MAX_CALLS = 220;
+const dyCond = (field: string, action: string, value: string | number) => ({ field, arguments: [{ action, value }] });
+
+/** One page of one base-price slice, the body DY's own script posts. */
+export function dyBody(m: DyMarket, lo: number, hi: number, markdown: boolean, exclude: string[]): string {
+  const conditions = [dyCond("price", "GTE", lo), dyCond("price", "LT", hi)];
+  if (markdown) conditions.unshift(dyCond("is_markdown", "IS", "TRUE"));
+  return JSON.stringify({
+    data: [
+      {
+        wId: m.widget,
+        fId: m.feed,
+        maxProducts: DY_PAGE,
+        rules: [{ id: -1, type: "include", slots: [], query: { conditions } }],
+        filtering: exclude.length ? [{ type: "exclude", field: "group_id", value: exclude }] : [],
+      },
+    ],
+    ctx: { type: "HOMEPAGE", lng: m.lng },
+    uid: "-5231987654321",
+  });
+}
+
+/** Map one localized DY row to a record; null unless this market charges less than its own list price. Pure. */
+export function mapDyItem(it: any, country: CountryCode): ProductRecord | null {
+  const m = MK_DY[country];
+  if (!m || !it?.group_id || !it?.sku || typeof it.url !== "string" || !it.url.startsWith(m.prefix)) return null;
+  if (String(it.is_markdown).toUpperCase() !== "TRUE") return null;
+  const list = num(it.price);
+  const sale = num(it.display_price);
+  if (list == null || sale == null || !(sale < list)) return null;
+  const name = decodeEntities(String(it.name ?? "")).replace(/\s+/g, " ").trim();
+  if (!name) return null;
+  const image = typeof it.image_url === "string" && /^https:\/\//.test(it.image_url) ? it.image_url : null;
+  const stock = Number(it.stock_quantity);
+  return {
+    brand: "michaelkors",
+    country,
+    externalId: String(it.group_id),
+    name,
+    url: it.url,
+    imageUrl: image,
+    images: cleanGallery([image], image),
+    price: toMinor(sale),
+    listPrice: toMinor(list),
+    currency: COUNTRIES[country].currency,
+    inStock: it.in_stock !== false && String(it.in_stock) !== "false" && !(Number.isFinite(stock) && stock <= 0),
+    category: categoryOf(name, country),
+    gender: /^male$/i.test(String(it.gender ?? "")) ? "erkek" : "kadin",
+    variants: null,
+    groupKey: null,
+    colorName: typeof it.colour === "string" && it.colour.trim() ? titleCase(it.colour.trim()) : null,
+  };
+}
+
+/** Both passes over the DY feed; one record per style (in stock first, then the lowest sku, so runs agree). */
+export async function listMkDy(country: CountryCode): Promise<ProductRecord[]> {
+  const m = MK_DY[country];
+  if (!m) return [];
+  const url = `https://rcom.dynamicyield.com/v3/recommend/${m.section}`;
+  const best = new Map<string, { r: ProductRecord; sku: string }>();
+  let calls = 0;
+  let rows = 0;
+  const keep = (it: any) => {
+    const r = mapDyItem(it, country);
+    if (!r) return;
+    const sku = String(it.sku);
+    const cur = best.get(r.externalId);
+    if (!cur || (r.inStock && !cur.r.inStock) || (r.inStock === cur.r.inStock && sku < cur.sku)) best.set(r.externalId, { r, sku });
+  };
+  const slice = async (lo: number, hi: number, markdown: boolean): Promise<void> => {
+    const seen: string[] = [];
+    const got: any[] = [];
+    for (let page = 0; page < DY_SLICE_PAGES; page++) {
+      if (++calls > DY_MAX_CALLS) throw new Error(`michaelkors/${country}: DY walk passed ${DY_MAX_CALLS} calls`);
+      const res = await getJson<any>(url, {
+        country,
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=UTF-8" },
+        body: dyBody(m, lo, hi, markdown, seen),
+        timeoutMs: 45_000,
+      });
+      // `fallback` slots are DY's filler when the rule runs dry, not matches.
+      const slots: any[] = (res?.response?.[0]?.slots ?? []).filter((s: any) => s?.item && !s.fallback);
+      rows += slots.length;
+      let fresh = 0;
+      for (const s of slots) {
+        const g = String(s.item.group_id ?? "");
+        if (!g || seen.includes(g)) continue;
+        seen.push(g);
+        got.push(s.item);
+        fresh++;
+      }
+      if (slots.length < DY_PAGE || !fresh) {
+        got.forEach(keep);
+        return;
+      }
+    }
+    // Still full after DY_SLICE_PAGES: halve the slice (its first pages are read again, cheaply).
+    if (hi - lo <= 1) {
+      got.forEach(keep);
+      return;
+    }
+    const mid = Math.round((lo + hi) / 2);
+    await slice(lo, mid, markdown);
+    await slice(mid, hi, markdown);
+  };
+  const pass = async (markdown: boolean) => {
+    await slice(0, 4096, markdown);
+    await slice(4096, 1e7, markdown);
+  };
+  await Promise.all(m.base ? [pass(true)] : [pass(true), pass(false)]);
+  console.log(`michaelkors/${country}: DY feed ${best.size} reduced styles from ${rows} rows in ${calls} calls`);
+  const all = [...best.values()].map((x) => x.r);
+  return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
+}
 
 /** Safari carries no client hints, so Akamai has nothing to find inconsistent. */
 const SAFARI_UA =
@@ -517,6 +690,19 @@ export async function crawlGrid(country: CountryCode, male: boolean, emptyRetryM
 
 export async function listMichaelKors(country: CountryCode): Promise<ProductRecord[]> {
   if (!MK_MARKETS[country]) return [];
+  if (MK_DY[country]) {
+    try {
+      const rows = await listMkDy(country);
+      if (rows.length) return rows;
+      console.warn(`michaelkors/${country}: DY feed gave no reduced styles, trying the sale grid`);
+    } catch (err) {
+      console.warn(`michaelkors/${country}: DY feed failed, trying the sale grid — ${String(err)}`);
+    }
+  }
+  return listMkGrid(country);
+}
+
+async function listMkGrid(country: CountryCode): Promise<ProductRecord[]> {
   const started = Date.now();
   const elapsed = () => Date.now() - started;
   const tiles = await crawlGrid(country, false);
