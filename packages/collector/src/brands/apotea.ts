@@ -61,15 +61,24 @@ export const apoteaImage = (url: string): string =>
 
 const num = (x: unknown): number => (typeof x === "number" ? x : parseFloat(String(x ?? "")));
 
-/** Map one search article. Pure. Returns only real markdowns of non-medicines. */
-export function mapApotea(a: any, country: CountryCode = "SE"): ProductRecord | null {
+/**
+ * Map one search article. Pure. Returns only real markdowns of non-medicines,
+ * unless `fullPrice`: then a non-medicine without a markdown is a full-price
+ * row (`listPrice` null) — the catalogue tracked between campaigns.
+ */
+export function mapApotea(a: any, country: CountryCode = "SE", fullPrice = false): ProductRecord | null {
   const id = a?.id != null ? String(a.id) : "";
   const name = String(a?.name ?? "").trim();
   const path = typeof a?.path === "string" ? a.path.trim() : "";
   if (!id || !name || !path || a?.isMedicine) return null;
-  const price = num(a?.campaignPrice);
-  const was = num(a?.lowest_price);
-  if (!(price > 0) || !(was > price)) return null;
+  let price = num(a?.campaignPrice);
+  let was: number | null = num(a?.lowest_price);
+  if (!(price > 0) || !(was > price)) {
+    if (!fullPrice) return null;
+    price = num(a?.price);
+    was = null;
+    if (!(price > 0)) return null;
+  }
   const img = typeof a?.imageUrl === "string" && a.imageUrl ? apoteaImage(a.imageUrl) : null;
   return {
     brand: "apotea",
@@ -80,7 +89,7 @@ export function mapApotea(a: any, country: CountryCode = "SE"): ProductRecord | 
     imageUrl: img,
     images: cleanGallery([img], img),
     price: toMinor(price),
-    listPrice: toMinor(was),
+    listPrice: was != null ? toMinor(was) : null,
     currency: COUNTRIES[country].currency,
     inStock: a?.isPurchasable === true,
     category: null,
@@ -183,7 +192,34 @@ export async function listApotea(country: CountryCode, cap = 1500): Promise<Prod
     if (!(err instanceof RequestCap) || !byId.size) throw err;
     console.log(`${(err as Error).message}; keeping ${byId.size} deals from ${read} campaigns`);
   }
-  if (!read) throw new Error(`apotea/${country}: none of ${paths.length} campaigns is a beauty markdown`);
+  if (!read) {
+    // 2026-12-29: between Christmas and New Year the week's 8 banners were one
+    // code-only sale ("mellandagsrea med koden REA25"), brand pages and a
+    // gift-with-purchase, and no beauty category had a markdown (0 of 60 on
+    // page 1 of smink/ansikte/kroppsvard). Failing kept last week's campaign
+    // rows live at prices the shop no longer charged (2 failed runs). So, as
+    // COS/Gullfunn do between sales, track the beauty catalogue at full price.
+    const per = Math.max(1, Math.ceil(cap / APOTEA_BEAUTY.size / 60));
+    const takeFull = (d: any) => {
+      for (const a of d?.articles ?? []) {
+        const r = mapApotea(a, country, true);
+        if (r && !byId.has(r.externalId)) byId.set(r.externalId, r);
+      }
+    };
+    try {
+      for (const cat of APOTEA_BEAUTY) {
+        for (let page = 1; page <= per && byId.size < cap; page++) {
+          const d = await search({ categoryPath: cat }, page);
+          takeFull(d);
+          if (!d?.hasNextPage) break;
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof RequestCap) || !byId.size) throw err;
+    }
+    if (!byId.size) throw new Error(`apotea/${country}: none of ${paths.length} campaigns is a beauty markdown, and the beauty catalogue is empty`);
+    console.log(`apotea/${country}: no beauty markdown in ${paths.length} campaigns; tracking ${byId.size} beauty rows at full price`);
+  }
   const all = [...byId.values()];
   return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, cap);
 }

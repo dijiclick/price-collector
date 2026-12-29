@@ -182,16 +182,44 @@ export async function retryPages(
   return todo;
 }
 
-export async function listProducts(): Promise<ProductRecord[]> {
+/**
+ * Re-ask rounds for pages lost in the walk. They run once, after EVERY
+ * category has been walked, so the first round already comes a full category
+ * walk (~40-60 s) after the burst that lost them. 2026-12-28/29: runners lost
+ * 2-13 pages of category 1 in 5 of 8 runs and the old in-place rounds (10 s +
+ * 30 s pauses) never won them back, while the same pages answered fine from a
+ * quiet line minutes later.
+ */
+const LATE_ROUNDS = [
+  { pauseMs: 5_000, width: 4 },
+  { pauseMs: 20_000, width: 2 },
+  { pauseMs: 40_000, width: 1 },
+];
+/** Retries stop being started past this point, well inside the 300 s brand timeout. */
+const WALK_DEADLINE_MS = Number(process.env.BOYNER_DEADLINE_MS ?? 250_000);
+
+/** `order` "fill" asks the default ordering, for the gap-fill walk. */
+type PageFetcher = (cat: number, page: number, order?: "sale" | "fill") => Promise<any>;
+
+/** Walk every category, retry the lost pages at the end, refuse a partial catalogue. */
+export async function walkCategories(
+  fetchPage: PageFetcher,
+  opts: {
+    categories?: number[];
+    concurrency?: number;
+    rounds?: { pauseMs: number; width: number }[];
+    deadlineMs?: number;
+    now?: () => number;
+  } = {},
+): Promise<ProductRecord[]> {
+  const categories = opts.categories ?? CATEGORIES;
+  const rounds = opts.rounds ?? LATE_ROUNDS;
+  const now = opts.now ?? Date.now;
+  const deadline = now() + (opts.deadlineMs ?? WALK_DEADLINE_MS);
   const byId = new Map<string, ProductRecord>();
+  const walks: { cat: number; total: number; pages: number; seen: Set<string>; failed: number[] }[] = [];
 
-  const fetchPage = async (cat: number, page: number): Promise<any> =>
-    getJson<any>(`${API}?CategoryID=${cat}&Page=${page}&OrderOption=Sale`, {
-      headers: HEADERS,
-    }).catch(() => null);
-
-  let seen = new Set<string>();
-  const absorb = (data: any, gender: ProductRecord["gender"]) => {
+  const absorbInto = (seen: Set<string>, gender: ProductRecord["gender"]) => (data: any) => {
     for (const p of data?.Result?.ProductList ?? []) {
       if (p?.ID != null) seen.add(String(p.ID));
       const rec = mapProduct(p, gender);
@@ -199,13 +227,14 @@ export async function listProducts(): Promise<ProductRecord[]> {
     }
   };
 
-  for (const cat of CATEGORIES) {
+  for (const cat of categories) {
     const gender = CATEGORY_GENDER[cat] ?? null;
+    const seen = new Set<string>();
+    const absorb = absorbInto(seen, gender);
     // Page 1 reports TotalPageCount, which is what bounds the crawl.
-    seen = new Set();
     const first = await fetchPage(cat, 1);
     if (!first?.Result) throw new Error(`boyner: category ${cat} page 1 failed — partial catalogue refused`);
-    absorb(first, gender);
+    absorb(first);
     const total = Number(first.Result.TotalItemCount ?? 0);
     const pages = Number(first.Result.TotalPageCount ?? 1);
     if (pages > MAX_PAGES) throw new Error(`boyner: category ${cat} has ${pages} pages, over the cap of ${MAX_PAGES}`);
@@ -213,24 +242,74 @@ export async function listProducts(): Promise<ProductRecord[]> {
     let next = 2;
     const failed: number[] = [];
     await Promise.all(
-      Array.from({ length: Math.min(PAGE_CONCURRENCY, Math.max(0, pages - 1)) }, async () => {
+      Array.from({ length: Math.min(opts.concurrency ?? PAGE_CONCURRENCY, Math.max(0, pages - 1)) }, async () => {
         while (next <= pages) {
           const n = next++;
           const d = await fetchPage(cat, n);
-          if (d?.Result) absorb(d, gender);
+          if (d?.Result) absorb(d);
           else failed.push(n);
         }
       }),
     );
-    // A lost page is 24 rows the collector would mark sold out: retry them
-    // (a few at a time, after a pause — Cloudflare answers a burst with 429
-    // for a while), then refuse a partial catalogue.
-    const lost = await retryPages(failed.splice(0), (n) => fetchPage(cat, n), (d) => absorb(d, gender));
-    failed.push(...lost);
-    if (failed.length) throw new Error(`boyner: ${failed.length} listing pages of category ${cat} failed — partial catalogue refused`);
+    walks.push({ cat, total, pages, seen, failed });
+  }
+
+  // A lost page is 24 rows the collector would mark sold out: retry them (a few
+  // at a time, after a pause — Cloudflare answers a burst with 429 for a
+  // while), then refuse a partial catalogue.
+  for (const w of walks) {
+    if (!w.failed.length) continue;
+    const gender = CATEGORY_GENDER[w.cat] ?? null;
+    let todo = w.failed.splice(0);
+    for (const round of rounds) {
+      if (!todo.length || now() + round.pauseMs > deadline) break;
+      todo = await retryPages(todo, (n) => fetchPage(w.cat, n), absorbInto(w.seen, gender), [round]);
+    }
+    w.failed.push(...todo);
+    if (w.failed.length) throw new Error(`boyner: ${w.failed.length} listing pages of category ${w.cat} failed — partial catalogue refused`);
+  }
+  // OrderOption=Sale repeats rows across pages (2026-12-29: 93,682 distinct IDs
+  // in 95,140 rows of category 1, ~1.5% the walk never sees; it was under 1% on
+  // 12-28 and the check below passed). The default ordering repeats different
+  // rows, so one walk in it fills the gap: the union was 95,059 of 95,140.
+  for (const w of walks) {
+    if (w.seen.size >= w.total * 0.99) continue;
+    const gender = CATEGORY_GENDER[w.cat] ?? null;
+    const absorb = absorbInto(w.seen, gender);
+    let next = 1;
+    await Promise.all(
+      Array.from({ length: Math.min(opts.concurrency ?? PAGE_CONCURRENCY, w.pages) }, async () => {
+        while (next <= w.pages && now() < deadline) {
+          const d = await fetchPage(w.cat, next++, "fill");
+          if (d?.Result) absorb(d);
+        }
+      }),
+    );
+  }
+  for (const w of walks) {
     // Paging a live index can shift rows between pages mid-walk; more than 1%
     // short of the shop's own count means the collector would sell out real stock.
-    if (seen.size < total * 0.99) throw new Error(`boyner: category ${cat} walk saw ${seen.size} of ${total} products — partial catalogue refused`);
+    if (w.seen.size < w.total * 0.99) throw new Error(`boyner: category ${w.cat} walk saw ${w.seen.size} of ${w.total} products — partial catalogue refused`);
   }
   return [...byId.values()];
+}
+
+export async function listProducts(): Promise<ProductRecord[]> {
+  const reasons = new Map<string, number>();
+  const fetchPage: PageFetcher = (cat, page, order = "sale") =>
+    getJson<any>(`${API}?CategoryID=${cat}&Page=${page}${order === "sale" ? "&OrderOption=Sale" : ""}`, {
+      headers: HEADERS,
+      // No timeout before 2026-12-29: one hung request held the brand to the
+      // 300 s cut-off (12-28 22:40 run).
+      timeoutMs: 30_000,
+    }).catch((e) => {
+      const why = String(e?.message ?? e).replace(/ for https?:\/\/\S+/, "").slice(0, 60);
+      reasons.set(why, (reasons.get(why) ?? 0) + 1);
+      return null;
+    });
+  try {
+    return await walkCategories(fetchPage);
+  } finally {
+    if (reasons.size) console.warn(`boyner: lost page attempts: ${[...reasons].map(([k, v]) => `${v}× ${k}`).join(", ")}`);
+  }
 }
