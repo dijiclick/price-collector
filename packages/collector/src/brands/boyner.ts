@@ -217,7 +217,7 @@ export async function walkCategories(
   const now = opts.now ?? Date.now;
   const deadline = now() + (opts.deadlineMs ?? WALK_DEADLINE_MS);
   const byId = new Map<string, ProductRecord>();
-  const walks: { cat: number; total: number; pages: number; seen: Set<string>; failed: number[] }[] = [];
+  const walks: { cat: number; total: number; pages: number; seen: Set<string>; failed: number[]; lost: number }[] = [];
 
   const absorbInto = (seen: Set<string>, gender: ProductRecord["gender"]) => (data: any) => {
     for (const p of data?.Result?.ProductList ?? []) {
@@ -251,12 +251,12 @@ export async function walkCategories(
         }
       }),
     );
-    walks.push({ cat, total, pages, seen, failed });
+    walks.push({ cat, total, pages, seen, failed, lost: 0 });
   }
 
   // A lost page is 24 rows the collector would mark sold out: retry them (a few
   // at a time, after a pause — Cloudflare answers a burst with 429 for a
-  // while), then refuse a partial catalogue.
+  // while).
   for (const w of walks) {
     if (!w.failed.length) continue;
     const gender = CATEGORY_GENDER[w.cat] ?? null;
@@ -265,15 +265,21 @@ export async function walkCategories(
       if (!todo.length || now() + round.pauseMs > deadline) break;
       todo = await retryPages(todo, (n) => fetchPage(w.cat, n), absorbInto(w.seen, gender), [round]);
     }
-    w.failed.push(...todo);
-    if (w.failed.length) throw new Error(`boyner: ${w.failed.length} listing pages of category ${w.cat} failed — partial catalogue refused`);
+    w.lost = todo.length;
   }
   // OrderOption=Sale repeats rows across pages (2026-12-29: 93,682 distinct IDs
   // in 95,140 rows of category 1, ~1.5% the walk never sees; it was under 1% on
   // 12-28 and the check below passed). The default ordering repeats different
   // rows, so one walk in it fills the gap: the union was 95,059 of 95,140.
+  //
+  // The same walk recovers pages that stay lost after every retry. Since
+  // 2026-12-29 21:10 two Sale-ordered pages of category 4 answer HTTP 500 to the
+  // runners on every attempt (8x per run, 9 runs refused, all 118k rows stale),
+  // while the rest of the walk is fine: the default ordering serves those rows
+  // on other pages, and the completeness check below still refuses a real gap.
   for (const w of walks) {
-    if (w.seen.size >= w.total * 0.99) continue;
+    if (!w.lost && w.seen.size >= w.total * 0.99) continue;
+    if (w.lost) console.warn(`boyner: ${w.lost} Sale pages of category ${w.cat} still lost after retries — filling from the default order`);
     const gender = CATEGORY_GENDER[w.cat] ?? null;
     const absorb = absorbInto(w.seen, gender);
     let next = 1;
@@ -289,7 +295,10 @@ export async function walkCategories(
   for (const w of walks) {
     // Paging a live index can shift rows between pages mid-walk; more than 1%
     // short of the shop's own count means the collector would sell out real stock.
-    if (w.seen.size < w.total * 0.99) throw new Error(`boyner: category ${w.cat} walk saw ${w.seen.size} of ${w.total} products — partial catalogue refused`);
+    if (w.seen.size < w.total * 0.99) {
+      const lost = w.lost ? ` (${w.lost} listing pages lost)` : "";
+      throw new Error(`boyner: category ${w.cat} walk saw ${w.seen.size} of ${w.total} products${lost} — partial catalogue refused`);
+    }
   }
   return [...byId.values()];
 }
