@@ -39,8 +39,16 @@ const DETAIL_REQUESTS = Number(process.env.PUMA_INTL_DETAIL_REQUESTS ?? 25); // 
 const CAP = 1500;
 
 export const PUMA_MARKETS: Partial<Record<CountryCode, { host: string; locale: string; site: string; getOnly?: boolean }>> = {
-  US: { host: "us.puma.com", locale: "en-US", site: "https://us.puma.com/us/en", getOnly: true },
-  CA: { host: "ca.puma.com", locale: "en-CA", site: "https://ca.puma.com/ca/en", getOnly: true },
+  // US/CA (2026-12-31): us.puma.com and ca.puma.com answer /api/graphql with a
+  // bot-wall 403 (CloudFront + Fastly, set-cookie challenge) to runners since
+  // ~12-29 and to this sandbox too — GET and POST alike, so `getOnly` no longer
+  // helps. The graph behind uk.puma.com is the same nitro server and picks the
+  // shop from the `locale` header: guestLogon with en-US returns a SLAS token
+  // for channel NA, en-CA for channel CA (en-GB: GB), and the /sale listing
+  // then answers in USD / CAD with us./ca.puma.com product links (live: US
+  // 1,494 rows, CA 1,500). Product links still point at the market's own site.
+  US: { host: "uk.puma.com", locale: "en-US", site: "https://us.puma.com/us/en" },
+  CA: { host: "uk.puma.com", locale: "en-CA", site: "https://ca.puma.com/ca/en" },
   GB: { host: "uk.puma.com", locale: "en-GB", site: "https://uk.puma.com/uk/en" },
   CH: { host: "eu.puma.com", locale: "en-CH", site: "https://eu.puma.com/ch/en" },
   // EU, 2026-10-21: the same eu.puma.com graph, one `locale` per shop; the

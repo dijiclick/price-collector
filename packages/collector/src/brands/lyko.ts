@@ -17,10 +17,13 @@
  *   - `onlineStatus.interactionType` is "buy" when it can be bought; "monitor"
  *     (bevake) means sold out.
  *
- * The deals root (/no/deals-kupp, ~9k products: campaigns + outlet) sorted by
- * `discount` puts the real markdowns first (all ~440 of them inside the first
- * 1000 rows on 2026-10-11; combo deals fill the rest), so reading stops at the
- * first window that brings almost no markdowns. Paging is a window like
+ * The deals root (/no/deals-kupp, ~9k products: campaigns + outlet) is sorted
+ * by `discount`, which on 2026-10-11 put every real markdown in the first 1000
+ * rows. It no longer does (2026-12-31, FI: 3,658 rows, real markdowns per
+ * 500-row window 352/51/31/1/17/147/419/0 — 566 of 1,018 sit past row 2,500,
+ * plain 18% "Alkuperäishinta" cuts), and stopping at the first thin window
+ * kept FI at 435 for 6 runs against a 1,027 baseline. So the whole root is
+ * read, bounded by MAX_REQUESTS and the cap. Paging is a window like
  * Vita: `?count=N` first (model with `totalProductCount`), then
  * `?skip=S&count=E` (a bare array; E is the END index). Beauty cards carry no
  * sizes, so `variants` stays null; shades map to `colorName`.
@@ -40,8 +43,6 @@ export const LYKO_PATHS: Partial<Record<CountryCode, string>> = {
 };
 const WINDOW = 500;
 const MAX_REQUESTS = 30;
-/** Stop once a whole window brings fewer than this many real markdowns. */
-const MIN_YIELD = 5;
 const PAUSE_MS = Number(process.env.LYKO_PAUSE_MS ?? 700);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -133,7 +134,8 @@ export async function listLyko(country: CountryCode, cap = 1500): Promise<Produc
     const d = await get(`${base}&skip=${skip}&count=${skip + WINDOW}`).catch(() => null);
     const list: any[] | undefined = Array.isArray(d) ? d : d?.products?.products;
     if (!Array.isArray(list) || list.length === 0) break;
-    if (take(list) < MIN_YIELD) break;
+    // No early stop on a thin window: the discount sort scatters markdowns (see top).
+    take(list);
   }
   const all = [...byId.values()];
   return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, cap);
