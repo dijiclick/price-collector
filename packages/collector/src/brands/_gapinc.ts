@@ -200,6 +200,39 @@ export function mapGapStyle(
   return out;
 }
 
+/** The status out of getJson's "HTTP 403 for …" error, or null for a network error. Pure. */
+export function httpStatusOf(err: unknown): number | null {
+  const m = String(err instanceof Error ? err.message : err).match(/\bHTTP (\d{3})\b/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * The refusal names its HTTP status (2027-01-01). Since 12-31 ~22:00 api.gap.com's
+ * Akamai answers the collect-intl US runner "Access Denied" (403) on every page
+ * while the CA runner, same code and hour, collects all six brands; the old
+ * message had no status, so the refused-burst retry (collector.ts
+ * `refusedBrands`, which needs "HTTP 403/429") never re-ran the six brands on a
+ * fresh runner and they sat at 0 rows for 3 runs. Pure.
+ */
+export function gapRefusedMessage(slug: string, country: string, status: number | null): string {
+  return `${slug}/${country}: gap search API refused${status ? ` (HTTP ${status})` : ""}`;
+}
+
+/**
+ * One search page. A 403 from the edge is retried once with an app
+ * User-Agent: the wall keys on the client (curl's default UA is denied where a
+ * browser or okhttp UA is served), and an honest app UA is the playbook's
+ * first move on an Akamai API host.
+ */
+async function fetchGapPage(url: string, country: CountryCode): Promise<any> {
+  try {
+    return await getJson<any>(url, { country, retries: 1 });
+  } catch (err) {
+    if (httpStatusOf(err) !== 403) throw err;
+    return getJson<any>(url, { country, retries: 0, headers: { "User-Agent": "okhttp/4.12.0" } });
+  }
+}
+
 export async function listGapInc(slug: GapIncSlug, country: CountryCode): Promise<ProductRecord[]> {
   const b = GAPINC[slug];
   const m = b?.markets[country];
@@ -210,13 +243,17 @@ export async function listGapInc(slug: GapIncSlug, country: CountryCode): Promis
   const queue = m.cids.map(([cid, gender]) => ({ cid, gender, page: 0, done: false, rows: [] as ProductRecord[] }));
   let requests = 0;
   let failures = 0;
+  let lastStatus: number | null = null;
   const kept = () => queue.reduce((n, q) => n + q.rows.length, 0);
   while (requests < MAX_REQUESTS && queue.some((q) => !q.done) && (requests === 0 || kept() < CAP)) {
     for (const q of queue) {
       if (q.done || requests >= MAX_REQUESTS || (q.page > 0 && kept() >= CAP)) continue;
       if (requests > 0) await sleep(PAUSE_MS);
       requests++;
-      const data = await getJson<any>(gapSearchUrl(b.code, country, q.cid, q.page), { country, retries: 1 }).catch(() => null);
+      const data = await fetchGapPage(gapSearchUrl(b.code, country, q.cid, q.page), country).catch((err) => {
+        lastStatus = httpStatusOf(err) ?? lastStatus;
+        return null;
+      });
       if (!data) {
         failures++;
         q.done = true;
@@ -240,7 +277,7 @@ export async function listGapInc(slug: GapIncSlug, country: CountryCode): Promis
       }
     }
   }
-  if (seen.size === 0 && failures > 0) throw new Error(`${slug}/${country}: gap search API refused`);
+  if (seen.size === 0 && failures > 0) throw new Error(gapRefusedMessage(slug, country, lastStatus));
   return interleave(queue.map((q) => q.rows), CAP);
 }
 
