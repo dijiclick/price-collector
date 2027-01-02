@@ -103,30 +103,47 @@ export function mapBlivakkerCard(card: string, country: CountryCode = "NO"): Pro
   };
 }
 
+/**
+ * Lists read in order, merged by product id (2027-01-02). The seasonal /salg
+ * campaign page emptied after Christmas ("Produkter: 0"; 11 runs at 0 rows)
+ * while the permanent "Salg og tilbud" category holds ~4,000 struck-through
+ * products, every card of its highest-discount pages reduced — so that
+ * category comes first and /salg only adds what it has on top.
+ */
+export const SOURCES = ["/products/salg-og-tilbud", "/salg"];
+
 export async function listBlivakker(country: CountryCode): Promise<ProductRecord[]> {
   if (country !== "NO") return [];
-  const html = await getText(`${SITE}/salg`, { country, headers: { Accept: "text/html" } });
-  const cid = componentIdFrom(html);
-  if (!cid) throw new Error("blivakker/NO: product list component not found on /salg");
   const byId = new Map<string, ProductRecord>();
-  for (let page = 0; page < MAX_PAGES; page++) {
-    await sleep(PAUSE_MS);
-    const d = await getJson<any>(
-      `${SITE}/ContentManagement/ProductList/ProductListGetMore/${cid}?skip=${page * TAKE}&take=${TAKE}&sort=6`,
-      { country, headers: { "X-Requested-With": "XMLHttpRequest" } },
-    );
-    const cards = cardsOf(String(d?.productsView ?? ""));
-    if (!cards.length) break;
-    let reduced = 0;
-    for (const c of cards) {
-      const r = mapBlivakkerCard(c, country);
-      if (r && r.listPrice != null) {
-        reduced++;
-        if (!byId.has(r.externalId)) byId.set(r.externalId, r);
-      }
+  const missing: string[] = [];
+  for (const path of SOURCES) {
+    if (byId.size >= CAP * 1.2) break;
+    const html = await getText(`${SITE}${path}`, { country, headers: { Accept: "text/html" } });
+    const cid = componentIdFrom(html);
+    if (!cid) {
+      missing.push(path);
+      continue;
     }
-    if (d?.hasMoreProducts === false || reduced === 0 || byId.size >= CAP * 1.2) break;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      await sleep(PAUSE_MS);
+      const d = await getJson<any>(
+        `${SITE}/ContentManagement/ProductList/ProductListGetMore/${cid}?skip=${page * TAKE}&take=${TAKE}&sort=6`,
+        { country, headers: { "X-Requested-With": "XMLHttpRequest" } },
+      );
+      const cards = cardsOf(String(d?.productsView ?? ""));
+      if (!cards.length) break;
+      let reduced = 0;
+      for (const c of cards) {
+        const r = mapBlivakkerCard(c, country);
+        if (r && r.listPrice != null) {
+          reduced++;
+          if (!byId.has(r.externalId)) byId.set(r.externalId, r);
+        }
+      }
+      if (d?.hasMoreProducts === false || reduced === 0 || byId.size >= CAP * 1.2) break;
+    }
   }
+  if (!byId.size && missing.length === SOURCES.length) throw new Error("blivakker/NO: product list component not found on " + missing.join(", "));
   const all = [...byId.values()];
   return [...all.filter((r) => r.inStock), ...all.filter((r) => !r.inStock)].slice(0, CAP);
 }

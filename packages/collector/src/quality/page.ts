@@ -142,6 +142,19 @@ export function pageFacts(html: string): PageFacts {
   const isWas = (v: string) => wasPrices.some((w) => w.amount === priceToMinor(v) && (w.currency === null || ogCurrency === null || w.currency === ogCurrency));
   for (const v of meta("product:price:amount|og:price:amount|product:sale_price:amount"))
     for (const part of v.split(/\s+[-–]\s+/)) push(isWas(part) ? wasPrices : prices, part, ogCurrency);
+  // The main price block's microdata price (Intimissimi TR/CH, 2027-01-02): the
+  // JSON-LD Offer states the list price (3990.0) while the page renders
+  // "₺2.795,00 (-30%) ₺3.990,00" from `itemprop=price content="2795.00"`. Only
+  // the block the page marks as the product's own price counts — the
+  // recommendation tiles above it carry microdata prices of other products.
+  for (const m of html.matchAll(/class=["'][^"']*\b(?:product-main-price|[\w-]*ProductDetail-price|pdp-price)\b[^"']*["']/gi)) {
+    const block = html.slice(m.index!, m.index! + 3000);
+    const p = block.match(/itemprop=["']?price["']?[^>]*?\bcontent=["']([\d.,]+)["']/i);
+    if (!p) continue;
+    const c = cur(block.match(/itemprop=["']?priceCurrency["']?[^>]*?\bcontent=["']([A-Za-z]{3})["']/i)?.[1]);
+    add(p[1], c);
+    break;
+  }
   // A Turkish basket price printed beside the shelf price ("Sepette %20 İndirim"
   // then "3,511.92 TL" — Nişantaşı Shoes, 2026-11-05). The collector stores that
   // basket price, and it is in no JSON-LD or meta tag, so read the label.
